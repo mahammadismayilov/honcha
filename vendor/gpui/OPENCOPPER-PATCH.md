@@ -26,3 +26,12 @@ Microsoft's documentation for references and the hit-testing tradeoff. A gray ou
 wide across display scales. The app sends explicit `WM_SYSCOMMAND` messages to the actual HWND for minimize,
 maximize/restore, close, and dragging. GPUI native control hit boxes are not used
 by the app; mouse presses on the buttons are handled directly.
+
+## Startup work reuse
+
+Runtime shader compilation caches owned immutable bytecode per module/target in
+a process-wide synchronized map. No COM blobs or device-bound shader objects are
+shared across devices. Compilation failures remain retryable. Adapter probing
+returns the validated device/context instead of discarding them and creating a
+second device. The graphics diagnostic checks all shader cache entries and
+repeats initialization with a fresh device.

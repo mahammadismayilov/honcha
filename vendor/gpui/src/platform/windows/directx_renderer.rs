@@ -1400,7 +1400,7 @@ pub(crate) mod shader_resources {
         core::PCSTR,
     };
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum ShaderModule {
         Quad,
         Shadow,
@@ -1412,20 +1412,20 @@ pub(crate) mod shader_resources {
         EmojiRasterization,
     }
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
     pub(crate) enum ShaderTarget {
         Vertex,
         Fragment,
     }
 
-    pub(crate) struct RawShaderBytes<'t> {
-        inner: &'t [u8],
-
+    pub(crate) struct RawShaderBytes {
+        #[cfg(not(any(debug_assertions, feature = "windows-runtime-shaders")))]
+        inner: &'static [u8],
         #[cfg(any(debug_assertions, feature = "windows-runtime-shaders"))]
-        _blob: ID3DBlob,
+        inner: std::sync::Arc<[u8]>,
     }
 
-    impl<'t> RawShaderBytes<'t> {
+    impl RawShaderBytes {
         pub(crate) fn new(module: ShaderModule, target: ShaderTarget) -> Result<Self> {
             #[cfg(not(any(debug_assertions, feature = "windows-runtime-shaders")))]
             {
@@ -1433,19 +1433,38 @@ pub(crate) mod shader_resources {
             }
             #[cfg(any(debug_assertions, feature = "windows-runtime-shaders"))]
             {
+                use std::{
+                    collections::HashMap,
+                    sync::{Arc, Mutex, OnceLock},
+                };
+                type Cache = HashMap<(ShaderModule, ShaderTarget), Arc<[u8]>>;
+                static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+                // Serialize misses so simultaneous window creation compiles each
+                // entry once. Cache owned bytes, never device-bound COM objects.
+                let mut cache = CACHE
+                    .get_or_init(Default::default)
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Shader bytecode cache lock poisoned"))?;
+                if let Some(inner) = cache.get(&(module, target)) {
+                    return Ok(Self {
+                        inner: inner.clone(),
+                    });
+                }
                 let blob = build_shader_blob(module, target)?;
-                let inner = unsafe {
+                let bytes = unsafe {
                     std::slice::from_raw_parts(
-                        blob.GetBufferPointer() as *const u8,
+                        blob.GetBufferPointer().cast::<u8>(),
                         blob.GetBufferSize(),
                     )
                 };
-                Ok(Self { inner, _blob: blob })
+                let inner: Arc<[u8]> = Arc::from(bytes);
+                cache.insert((module, target), inner.clone());
+                Ok(Self { inner })
             }
         }
 
-        pub(crate) fn as_bytes(&'t self) -> &'t [u8] {
-            self.inner
+        pub(crate) fn as_bytes(&self) -> &[u8] {
+            &self.inner
         }
 
         #[cfg(not(any(debug_assertions, feature = "windows-runtime-shaders")))]

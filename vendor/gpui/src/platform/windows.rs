@@ -92,6 +92,11 @@ pub(crate) fn validate_windows_graphics_impl() -> anyhow::Result<()> {
         for target in [ShaderTarget::Vertex, ShaderTarget::Fragment] {
             let bytes = RawShaderBytes::new(module, target)
                 .with_context(|| format!("Loading {module:?} {target:?} shader"))?;
+            let cached = RawShaderBytes::new(module, target)?;
+            anyhow::ensure!(
+                std::ptr::eq(bytes.as_bytes(), cached.as_bytes()),
+                "Shader cache did not reuse {module:?} {target:?} bytecode"
+            );
             unsafe {
                 match target {
                     ShaderTarget::Vertex => {

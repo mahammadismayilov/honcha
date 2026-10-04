@@ -442,33 +442,32 @@ impl Copper {
         }
         self.report(result, "Saved on this device.", cx);
     }
-    fn visible(&self, cx: &App) -> Vec<Note> {
+    fn visible(&self, cx: &App) -> HashMap<Uuid, Vec<usize>> {
         let query = self.search.read(cx).value().to_lowercase();
-        self.store
-            .data
-            .notes
-            .iter()
-            .filter(|n| {
-                (self.all
-                    || !query.is_empty()
-                    || n.section_id == self.store.data.settings.active_section)
-                    && (self.show_done || !n.done)
-                    && (query.is_empty()
-                        || format!(
-                            "{} {} {}",
-                            n.text,
-                            n.source,
-                            n.attachments
-                                .iter()
-                                .map(|a| a.name.as_str())
-                                .collect::<Vec<_>>()
-                                .join(" ")
-                        )
-                        .to_lowercase()
-                        .contains(&query))
-            })
-            .cloned()
-            .collect()
+        let mut grouped = HashMap::<Uuid, Vec<usize>>::new();
+        for (index, n) in self.store.data.notes.iter().enumerate() {
+            if (self.all
+                || !query.is_empty()
+                || n.section_id == self.store.data.settings.active_section)
+                && (self.show_done || !n.done)
+                && (query.is_empty()
+                    || format!(
+                        "{} {} {}",
+                        n.text,
+                        n.source,
+                        n.attachments
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                    .to_lowercase()
+                    .contains(&query))
+            {
+                grouped.entry(n.section_id).or_default().push(index);
+            }
+        }
+        grouped
     }
     fn copy(&mut self, _: &CopyNotes, _: &mut Window, cx: &mut Context<Self>) {
         if self.selected.is_empty() {
@@ -1153,11 +1152,9 @@ impl Render for Copper {
                     .into_any_element(),
             );
             index += 1;
-            for note in notes.iter().filter(|n| n.section_id == id) {
-                elements.push(
-                    self.note(note.clone(), index, window, cx)
-                        .into_any_element(),
-                );
+            for &note_index in notes.get(&id).into_iter().flatten() {
+                let note = self.store.data.notes[note_index].clone();
+                elements.push(self.note(note, index, window, cx).into_any_element());
                 index += 1;
             }
         }
@@ -1178,8 +1175,8 @@ impl Render for Copper {
             now,
             window,
         );
-        self.note_motion
-            .retain(|id, _| self.store.data.notes.iter().any(|note| note.id == *id));
+        let live_note_ids: HashSet<_> = self.store.data.notes.iter().map(|note| note.id).collect();
+        self.note_motion.retain(|id, _| live_note_ids.contains(id));
         let view = cx.entity();
         let pin = self.store.data.settings.always_on_top;
         let show_done = self.show_done;
