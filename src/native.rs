@@ -1,0 +1,1386 @@
+#[cfg(any(windows, test))]
+mod keyboard;
+#[cfg(windows)]
+mod panel;
+use std::sync::mpsc::{self, Receiver};
+
+#[derive(Debug)]
+pub enum NativeEvent {
+    Captured(String, String),
+    Show,
+    Toggle,
+    CaptureRequest(isize),
+    Status(String),
+    Attention(String),
+}
+#[derive(Clone, Copy, Debug)]
+pub enum WindowAction {
+    Minimize,
+    ToggleMaximize,
+    Close,
+    Move,
+}
+pub struct Native {
+    pub events: Receiver<NativeEvent>,
+}
+impl Native {
+    /// Helper mode returns before opening the note store, instance lock, or UI.
+    pub fn run_capture_helper() -> bool {
+        #[cfg(windows)]
+        {
+            windows_impl::run_capture_helper()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    pub fn start() -> Self {
+        let (sender, events) = mpsc::channel();
+        #[cfg(windows)]
+        windows_impl::start(sender);
+        #[cfg(not(windows))]
+        let _ = sender;
+        Self { events }
+    }
+    pub fn gestures(&self, settings: &crate::model::Settings) {
+        #[cfg(windows)]
+        windows_impl::configure_gestures(settings);
+        #[cfg(not(windows))]
+        let _ = settings;
+    }
+    pub fn capture(&self, source: isize) {
+        #[cfg(windows)]
+        windows_impl::capture_async(source);
+        #[cfg(not(windows))]
+        let _ = source;
+    }
+    pub fn is_focused(&self) -> bool {
+        #[cfg(windows)]
+        {
+            windows_impl::is_focused()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    pub fn paste(&self) {
+        #[cfg(windows)]
+        windows_impl::paste();
+    }
+    pub fn hide(&self) {
+        #[cfg(windows)]
+        windows_impl::hide();
+    }
+    pub fn show(&self) {
+        #[cfg(windows)]
+        windows_impl::show();
+    }
+    pub fn hide_current() {
+        #[cfg(windows)]
+        windows_impl::hide();
+    }
+    pub fn pin(&self, enabled: bool) {
+        #[cfg(windows)]
+        windows_impl::pin(enabled);
+        #[cfg(not(windows))]
+        let _ = enabled;
+    }
+    #[cfg(windows)]
+    pub fn window_action(handle: isize, action: WindowAction) -> anyhow::Result<()> {
+        windows_impl::window_action(handle, action)
+    }
+    #[cfg(windows)]
+    pub fn capture_from_window(
+        executable: &std::path::Path,
+        handle: isize,
+        timeout: std::time::Duration,
+    ) -> anyhow::Result<(String, String)> {
+        windows_impl::capture_worker(
+            executable,
+            windows::Win32::Foundation::HWND(handle as *mut _),
+            timeout,
+        )
+    }
+    pub fn animations_enabled() -> bool {
+        #[cfg(windows)]
+        {
+            use windows::{Win32::UI::WindowsAndMessaging::*, core::BOOL};
+            let mut enabled = BOOL(1);
+            unsafe {
+                let _ = SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&mut enabled as *mut BOOL).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                );
+            }
+            enabled.as_bool()
+        }
+        #[cfg(not(windows))]
+        true
+    }
+    #[cfg(windows)]
+    pub fn bind_window(handle: isize) {
+        windows_impl::bind_window(handle);
+    }
+    #[cfg(windows)]
+    pub fn set_panel_owner(handle: isize) -> anyhow::Result<()> {
+        windows_impl::set_panel_owner(handle)
+    }
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::{
+        NativeEvent, WindowAction,
+        keyboard::{ShiftSide, TapDetector},
+        panel,
+    };
+    use anyhow::{Context, Result, bail, ensure};
+    use std::{
+        io::Read,
+        os::windows::process::CommandExt,
+        path::Path,
+        process::{Command, Stdio},
+        sync::{
+            Mutex, OnceLock,
+            atomic::{AtomicBool, AtomicIsize, Ordering},
+            mpsc::Sender,
+        },
+        thread,
+        time::{Duration, Instant},
+    };
+    use windows::{
+        Win32::{
+            Foundation::{GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            Graphics::Gdi::{
+                BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreatePalette, DeleteEnhMetaFile,
+                DeleteMetaFile, DeleteObject, GetEnhMetaFileBits, GetMetaFileBitsEx, GetObjectW,
+                GetPaletteEntries, HENHMETAFILE, HGDIOBJ, HPALETTE, LOGPALETTE, PALETTEENTRY,
+            },
+            System::{
+                Com::{
+                    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                    CoUninitialize,
+                },
+                DataExchange::{
+                    CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
+                    GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
+                    METAFILEPICT, OpenClipboard, SetClipboardData,
+                },
+                Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
+                LibraryLoader::GetModuleHandleW,
+                Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+                Threading::GetCurrentProcessId,
+            },
+            UI::{
+                Accessibility::{
+                    CUIAutomation, HWINEVENTHOOK, IUIAutomation, IUIAutomationTextPattern,
+                    SetWinEventHook, UIA_TextPatternId, UnhookWinEvent,
+                },
+                Input::KeyboardAndMouse::{
+                    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+                    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
+                    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+                },
+                Shell::{
+                    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+                    Shell_NotifyIconW,
+                },
+                WindowsAndMessaging::*,
+            },
+        },
+        core::{Interface, w},
+    };
+    static SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+    static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+    static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static BUSY: AtomicBool = AtomicBool::new(false);
+    pub fn window_action(handle: isize, action: WindowAction) -> Result<()> {
+        let hwnd = HWND(handle as *mut _);
+        ensure!(own(hwnd), "Window does not belong to OpenCopper");
+        unsafe {
+            let command = match action {
+                WindowAction::Minimize => SC_MINIMIZE,
+                WindowAction::ToggleMaximize => {
+                    if IsZoomed(hwnd).as_bool() {
+                        SC_RESTORE
+                    } else {
+                        SC_MAXIMIZE
+                    }
+                }
+                WindowAction::Close => SC_CLOSE,
+                WindowAction::Move => {
+                    // GPUI's client mouse handler may have captured the pointer.
+                    // Let Windows own the move loop after this event returns.
+                    let _ = ReleaseCapture();
+                    SC_MOVE | HTCAPTION
+                }
+            };
+            PostMessageW(
+                Some(hwnd),
+                WM_SYSCOMMAND,
+                WPARAM(command as usize),
+                LPARAM(0),
+            )?;
+        }
+        Ok(())
+    }
+    pub fn bind_window(handle: isize) {
+        let hwnd = HWND(handle as *mut _);
+        if !own(hwnd) {
+            return;
+        }
+        APP_WINDOW.store(handle, Ordering::Relaxed);
+        // DirectComposition owns the visible shape through premultiplied alpha.
+        // A GDI window region would add a separate integer-coordinate mask.
+    }
+    pub fn set_panel_owner(handle: isize) -> Result<()> {
+        let hwnd = HWND(handle as *mut _);
+        let panel = HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _);
+        ensure!(
+            own(hwnd) && own(panel) && hwnd != panel,
+            "Invalid owned window"
+        );
+        unsafe {
+            // A Win32 owned window stays above its owner, including a pinned
+            // notes panel. This does not replace the root panel's HWND.
+            SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, panel.0 as isize);
+            ensure!(
+                GetWindow(hwnd, GW_OWNER)? == panel,
+                "Could not set window owner"
+            );
+        }
+        Ok(())
+    }
+    static TAPS: OnceLock<Mutex<TapDetector>> = OnceLock::new();
+    fn output(event: NativeEvent) {
+        if let Some(sender) = SENDER.get() {
+            let _ = sender.send(event);
+        }
+    }
+    fn own(hwnd: HWND) -> bool {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            pid == GetCurrentProcessId()
+        }
+    }
+    fn pressed(key: VIRTUAL_KEY) -> bool {
+        unsafe { GetAsyncKeyState(key.0 as i32) < 0 }
+    }
+    fn wait_modifiers() -> Result<()> {
+        for _ in 0..35 {
+            if !pressed(VK_CONTROL) && !pressed(VK_SHIFT) && !pressed(VK_MENU) {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        bail!("Release Ctrl, Alt, and Shift and try again")
+    }
+    unsafe extern "system" fn foreground(
+        _: HWINEVENTHOOK,
+        _: u32,
+        hwnd: HWND,
+        _: i32,
+        _: i32,
+        _: u32,
+        _: u32,
+    ) {
+        // Observe only. Changing z-order inside a foreground hook can reenter
+        // GPUI while it is updating/activating a window. SetWindowPos in pin()
+        // already maintains the panel's topmost state; owned settings follows it.
+        if !hwnd.0.is_null() && !own(hwnd) {
+            PREVIOUS.store(hwnd.0 as isize, Ordering::Relaxed);
+        }
+    }
+    unsafe extern "system" fn keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if code >= 0 {
+            let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+            let down = matches!(wp.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            if down {
+                panel::input_changed();
+            }
+            if event.flags.0 & 0x10 == 0 {
+                let up = matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+                if (down || up)
+                    && let Some(taps) = TAPS.get()
+                {
+                    let side = match event.vkCode {
+                        0xa0 => Some(ShiftSide::Left),
+                        0xa1 => Some(ShiftSide::Right),
+                        _ => None,
+                    };
+                    let gesture = taps.try_lock().ok().and_then(|mut taps| {
+                        taps.key(
+                            side,
+                            down,
+                            pressed(VK_CONTROL) || pressed(VK_MENU),
+                            Instant::now(),
+                        )
+                    });
+                    match gesture {
+                        Some(ShiftSide::Left) => {
+                            let source = unsafe { GetForegroundWindow() };
+                            if !own(source) {
+                                output(NativeEvent::CaptureRequest(source.0 as isize));
+                            }
+                        }
+                        Some(ShiftSide::Right) => output(NativeEvent::Toggle),
+                        None => {}
+                    }
+                }
+            }
+        }
+        unsafe { CallNextHookEx(None, code, wp, lp) }
+    }
+    unsafe extern "system" fn mouse(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if code >= 0
+            && matches!(
+                wp.0 as u32,
+                WM_LBUTTONDOWN
+                    | WM_RBUTTONDOWN
+                    | WM_MBUTTONDOWN
+                    | WM_XBUTTONDOWN
+                    | WM_MOUSEWHEEL
+                    | WM_MOUSEHWHEEL
+            )
+        {
+            panel::input_changed();
+        }
+        unsafe { CallNextHookEx(None, code, wp, lp) }
+    }
+    fn send_control(key: u16) -> Result<()> {
+        let input: Vec<INPUT> = [
+            (VK_CONTROL.0, false),
+            (key, false),
+            (key, true),
+            (VK_CONTROL.0, true),
+        ]
+        .into_iter()
+        .map(|(vk, up)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        })
+        .collect();
+        ensure!(
+            unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) } == 4,
+            "Windows blocked input. Use clipboard capture for administrator apps"
+        );
+        Ok(())
+    }
+    fn clipboard_text() -> Result<String> {
+        unsafe {
+            OpenClipboard(None)?;
+            let result = (|| {
+                let handle = GetClipboardData(13)?;
+                let global = HGLOBAL(handle.0);
+                let ptr = GlobalLock(global) as *const u16;
+                ensure!(!ptr.is_null(), "Clipboard is unavailable");
+                let count = (GlobalSize(global) / 2).min(200001);
+                let bytes = std::slice::from_raw_parts(ptr, count);
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(count);
+                let text = String::from_utf16_lossy(&bytes[..end]);
+                let _ = GlobalUnlock(global);
+                Ok(text)
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    struct ClipboardLock;
+    impl ClipboardLock {
+        fn open(owner: Option<HWND>) -> Result<Self> {
+            for _ in 0..20 {
+                if unsafe { OpenClipboard(owner) }.is_ok() {
+                    return Ok(Self);
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            bail!("Clipboard is busy; try capturing again")
+        }
+    }
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+    struct ClipboardData {
+        format: u32,
+        handle: HANDLE,
+    }
+    impl Drop for ClipboardData {
+        fn drop(&mut self) {
+            if self.handle.0.is_null() {
+                return;
+            }
+            unsafe {
+                match self.format {
+                    2 | 9 | 130 => {
+                        let _ = DeleteObject(HGDIOBJ(self.handle.0));
+                    }
+                    14 | 142 => {
+                        let _ = DeleteEnhMetaFile(Some(HENHMETAFILE(self.handle.0)));
+                    }
+                    3 | 131 => {
+                        let global = HGLOBAL(self.handle.0);
+                        let picture = GlobalLock(global) as *const METAFILEPICT;
+                        if !picture.is_null() {
+                            let _ = DeleteMetaFile((*picture).hMF);
+                            let _ = GlobalUnlock(global);
+                        }
+                        let _ = GlobalFree(Some(global));
+                    }
+                    _ => {
+                        let _ = GlobalFree(Some(HGLOBAL(self.handle.0)));
+                    }
+                }
+            }
+        }
+    }
+    fn duplicate_memory(original: HANDLE, limit: usize) -> Result<(HANDLE, usize)> {
+        unsafe {
+            let global = HGLOBAL(original.0);
+            let length = GlobalSize(global);
+            ensure!(
+                length > 0 && length <= limit,
+                "Clipboard allocation is unavailable or too large"
+            );
+            let source = GlobalLock(global);
+            ensure!(!source.is_null(), "Clipboard allocation cannot be read");
+            let copied = (|| {
+                let copy = GlobalAlloc(GMEM_MOVEABLE, length)?;
+                let target = GlobalLock(copy);
+                if target.is_null() {
+                    let _ = GlobalFree(Some(copy));
+                    bail!("Clipboard backup allocation cannot be written");
+                }
+                std::ptr::copy_nonoverlapping(source.cast::<u8>(), target.cast::<u8>(), length);
+                let _ = GlobalUnlock(copy);
+                Ok((HANDLE(copy.0), length))
+            })();
+            let _ = GlobalUnlock(global);
+            copied
+        }
+    }
+    fn duplicate_clipboard_data(
+        format: u32,
+        original: HANDLE,
+        limit: usize,
+    ) -> Result<(ClipboardData, usize)> {
+        // Clipboard formats are not interchangeable handles. Follow Win32's
+        // memory ownership rules and copy GDI objects using their own APIs.
+        ensure!(
+            !(0x0200..=0x02ff).contains(&format) && format != 128,
+            "This clipboard contains application-owned data; use Capture clipboard instead"
+        );
+        let (handle, bytes) = unsafe {
+            match format {
+                2 | 130 => {
+                    let mut bitmap = BITMAP::default();
+                    ensure!(
+                        GetObjectW(
+                            HGDIOBJ(original.0),
+                            std::mem::size_of::<BITMAP>() as i32,
+                            Some((&mut bitmap as *mut BITMAP).cast())
+                        ) != 0,
+                        "Could not read clipboard bitmap"
+                    );
+                    let bytes = (bitmap.bmWidth.unsigned_abs() as usize)
+                        .saturating_mul(bitmap.bmHeight.unsigned_abs() as usize)
+                        .saturating_mul(4);
+                    ensure!(bytes <= limit, "Clipboard bitmap is too large");
+                    (
+                        CopyImage(original, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION)?,
+                        bytes,
+                    )
+                }
+                9 => {
+                    let palette = HPALETTE(original.0);
+                    let count = GetPaletteEntries(palette, 0, None) as usize;
+                    let bytes = 4 + count.saturating_mul(std::mem::size_of::<PALETTEENTRY>());
+                    ensure!(
+                        (1..=65535).contains(&count) && bytes <= limit,
+                        "Clipboard palette is unavailable or too large"
+                    );
+                    let mut memory = vec![0u32; bytes.div_ceil(4)];
+                    let description = memory.as_mut_ptr().cast::<LOGPALETTE>();
+                    (*description).palVersion = 0x300;
+                    (*description).palNumEntries = count as u16;
+                    let entries = std::slice::from_raw_parts_mut(
+                        std::ptr::addr_of_mut!((*description).palPalEntry).cast::<PALETTEENTRY>(),
+                        count,
+                    );
+                    ensure!(
+                        GetPaletteEntries(palette, 0, Some(entries)) as usize == count,
+                        "Could not read clipboard palette"
+                    );
+                    let copy = CreatePalette(description);
+                    ensure!(!copy.0.is_null(), "Could not back up clipboard palette");
+                    (HANDLE(copy.0), bytes)
+                }
+                14 | 142 => {
+                    let original = HENHMETAFILE(original.0);
+                    let bytes = GetEnhMetaFileBits(original, None) as usize;
+                    ensure!(
+                        bytes > 0 && bytes <= limit,
+                        "Clipboard metafile is unavailable or too large"
+                    );
+                    let copy = CopyEnhMetaFileW(original, None);
+                    ensure!(!copy.0.is_null(), "Could not back up clipboard metafile");
+                    (HANDLE(copy.0), bytes)
+                }
+                3 | 131 => {
+                    let (handle, length) = duplicate_memory(original, limit)?;
+                    let global = HGLOBAL(handle.0);
+                    let result = (|| {
+                        ensure!(
+                            length >= std::mem::size_of::<METAFILEPICT>(),
+                            "Invalid clipboard metafile"
+                        );
+                        let picture = GlobalLock(global).cast::<METAFILEPICT>();
+                        ensure!(!picture.is_null(), "Could not lock clipboard metafile");
+                        let copied = (|| {
+                            let bytes = GetMetaFileBitsEx((*picture).hMF, 0, None) as usize;
+                            ensure!(
+                                bytes > 0 && bytes <= limit - length,
+                                "Clipboard metafile is unavailable or too large"
+                            );
+                            let copy = CopyMetaFileW((*picture).hMF, None);
+                            ensure!(!copy.0.is_null(), "Could not back up clipboard metafile");
+                            (*picture).hMF = copy;
+                            Ok((handle, length + bytes))
+                        })();
+                        let _ = GlobalUnlock(global);
+                        copied
+                    })();
+                    if result.is_err() {
+                        let _ = GlobalFree(Some(global));
+                    }
+                    result?
+                }
+                _ => duplicate_memory(original, limit)?,
+            }
+        };
+        Ok((ClipboardData { format, handle }, bytes))
+    }
+    struct ClipboardSnapshot {
+        entries: Vec<ClipboardData>,
+        owner: HWND,
+    }
+    impl ClipboardSnapshot {
+        fn take() -> Result<Self> {
+            let owner = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            let mut snapshot = Self {
+                entries: vec![],
+                owner,
+            };
+            let _clipboard = ClipboardLock::open(None)?;
+            ensure!(
+                unsafe { CountClipboardFormats() } <= 128,
+                "Too many clipboard formats to back up safely"
+            );
+            let mut format = 0;
+            let mut size = 0usize;
+            loop {
+                format = unsafe { EnumClipboardFormats(format) };
+                if format == 0 {
+                    break;
+                }
+                // Win32 synthesizes CF_BITMAP from CF_DIB/CF_DIBV5. Prefer
+                // these portable allocations over another process-owned GDI
+                // handle when they are available (Microsoft's recommendation).
+                if format == 2
+                    && unsafe {
+                        IsClipboardFormatAvailable(8).is_ok()
+                            || IsClipboardFormatAvailable(17).is_ok()
+                    }
+                {
+                    continue;
+                }
+                eprintln!("capture: backing up clipboard format {format}");
+                let original = unsafe { GetClipboardData(format)? };
+                let (copy, bytes) =
+                    duplicate_clipboard_data(format, original, 64 * 1024 * 1024 - size)?;
+                size += bytes;
+                snapshot.entries.push(copy);
+            }
+            Ok(snapshot)
+        }
+        fn restore(&mut self, expected_sequence: u32) -> Result<()> {
+            let _clipboard = ClipboardLock::open(Some(self.owner))?;
+            // Never replace a newer clipboard update made by the user.
+            if unsafe { GetClipboardSequenceNumber() } != expected_sequence {
+                return Ok(());
+            }
+            unsafe {
+                EmptyClipboard()?;
+            }
+            for entry in &mut self.entries {
+                unsafe {
+                    SetClipboardData(entry.format, Some(entry.handle))?;
+                }
+                // Windows owns the allocation after SetClipboardData succeeds.
+                entry.handle = HANDLE::default();
+            }
+            Ok(())
+        }
+    }
+    impl Drop for ClipboardSnapshot {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.owner);
+            }
+        }
+    }
+    const MAX_CAPTURE_BYTES: usize = 800000;
+    const MAX_RESPONSE_BYTES: u64 = 2 * 1024 * 1024;
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "status", rename_all = "snake_case")]
+    enum CaptureResponse {
+        Captured { text: String, source: String },
+        Unavailable,
+        Error { message: String },
+    }
+    struct AutomationSelection {
+        password: bool,
+        text: Option<String>,
+    }
+    fn automation_selection() -> Result<AutomationSelection> {
+        // UI Automation clients should use a dedicated MTA apartment.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        }
+        let result = (|| unsafe {
+            let automation: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)?;
+            let element = automation.GetFocusedElement()?;
+            if element.CurrentIsPassword()?.as_bool() {
+                return Ok(AutomationSelection {
+                    password: true,
+                    text: None,
+                });
+            }
+            let pattern = match element
+                .GetCurrentPattern(UIA_TextPatternId)
+                .and_then(|p| p.cast::<IUIAutomationTextPattern>())
+            {
+                Ok(pattern) => pattern,
+                Err(_) => {
+                    return Ok(AutomationSelection {
+                        password: false,
+                        text: None,
+                    });
+                }
+            };
+            let ranges = pattern.GetSelection()?;
+            let count = ranges.Length()?;
+            ensure!((0..=64).contains(&count), "Too many selected text ranges");
+            let mut text = String::new();
+            for i in 0..count {
+                let value = ranges.GetElement(i)?.GetText(200000)?.to_string();
+                if !value.trim().is_empty() {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&value);
+                    ensure!(
+                        text.len() <= MAX_CAPTURE_BYTES,
+                        "Selected text is too large"
+                    );
+                }
+            }
+            Ok(AutomationSelection {
+                password: false,
+                text: (!text.is_empty()).then_some(text),
+            })
+        })();
+        // All UIA interfaces drop before their apartment is uninitialized.
+        unsafe {
+            CoUninitialize();
+        }
+        result
+    }
+    fn capture(
+        source: HWND,
+        source_pid: u32,
+        parent_pid: u32,
+        clipboard: bool,
+    ) -> Result<Option<(String, String)>> {
+        wait_modifiers()?;
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(source, Some(&mut pid));
+        }
+        ensure!(
+            pid == source_pid && pid != parent_pid && !own(source),
+            "Select text in another app first"
+        );
+        ensure!(
+            unsafe { GetForegroundWindow() } == source,
+            "The source app changed; capture again"
+        );
+        let mut title = [0u16; 512];
+        let len = unsafe { GetWindowTextW(source, &mut title) };
+        let title = String::from_utf16_lossy(&title[..len.max(0) as usize]);
+        if !clipboard {
+            eprintln!("capture: UI Automation query");
+            if let Ok(selection) = automation_selection() {
+                ensure!(!selection.password, "Password fields are not captured");
+                if let Some(text) = selection.text {
+                    ensure!(
+                        unsafe { GetForegroundWindow() } == source,
+                        "The source app changed; capture again"
+                    );
+                    return Ok(Some((text, title)));
+                }
+            }
+            // The parent starts a fresh helper for Win32 clipboard fallback.
+            // Never reuse a process that loaded a UI Automation provider.
+            eprintln!("capture: UI Automation unavailable");
+            return Ok(None);
+        }
+        eprintln!("capture: clipboard fallback in fresh helper");
+        let result = (|| -> Result<String> {
+            eprintln!("capture: clipboard backup");
+            let mut previous = ClipboardSnapshot::take()?;
+            eprintln!("capture: clipboard backup complete");
+            let before = unsafe { GetClipboardSequenceNumber() };
+            ensure!(
+                unsafe { GetForegroundWindow() } == source,
+                "The source app changed; capture again"
+            );
+            eprintln!("capture: sending Ctrl+C");
+            send_control(0x43)?;
+            for _ in 0..35 {
+                thread::sleep(Duration::from_millis(25));
+                if unsafe { GetClipboardSequenceNumber() } != before {
+                    break;
+                }
+            }
+            let after = unsafe { GetClipboardSequenceNumber() };
+            ensure!(
+                after != before,
+                "No selected text found. Copy it first, then use Capture clipboard"
+            );
+            eprintln!("capture: reading copied text");
+            let text = clipboard_text();
+            eprintln!("capture: clipboard restoration");
+            previous.restore(after)?;
+            let text = text?;
+            ensure!(!text.trim().is_empty(), "No text found in selection");
+            ensure!(
+                text.len() <= MAX_CAPTURE_BYTES,
+                "Selected text is too large"
+            );
+            Ok(text)
+        })();
+        result.map(|text| Some((text, title)))
+    }
+    pub fn run_capture_helper() -> bool {
+        let args: Vec<_> = std::env::args_os().collect();
+        let clipboard = match args.get(1).and_then(|arg| arg.to_str()) {
+            Some("--capture-selection") => false,
+            Some("--capture-clipboard-selection") => true,
+            _ => return false,
+        };
+        unsafe {
+            SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+        }
+        let result = (|| -> Result<()> {
+            ensure!(args.len() == 6, "Invalid capture helper arguments");
+            let handle: isize = args[2].to_str().context("Invalid source window")?.parse()?;
+            let source_pid: u32 = args[3]
+                .to_str()
+                .context("Invalid source process")?
+                .parse()?;
+            let parent_pid: u32 = args[4].to_str().context("Invalid app process")?.parse()?;
+            let response = match capture(HWND(handle as *mut _), source_pid, parent_pid, clipboard)
+            {
+                Ok(Some((text, source))) => CaptureResponse::Captured { text, source },
+                Ok(None) => CaptureResponse::Unavailable,
+                Err(error) => CaptureResponse::Error {
+                    message: error.to_string(),
+                },
+            };
+            std::fs::write(&args[5], serde_json::to_vec(&response)?)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        true
+    }
+    pub(super) fn capture_worker(
+        executable: &Path,
+        source: HWND,
+        timeout: Duration,
+    ) -> Result<(String, String)> {
+        let mut pid = 0;
+        unsafe {
+            GetWindowThreadProcessId(source, Some(&mut pid));
+        }
+        ensure!(pid != 0 && !own(source), "Select text in another app first");
+        let temporary = tempfile::tempdir()?;
+        let deadline = Instant::now() + timeout;
+        for clipboard in [false, true] {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(
+                !remaining.is_zero(),
+                "Selection capture timed out. Copy the text manually and use Capture clipboard."
+            );
+            let budget = if clipboard {
+                remaining
+            } else {
+                remaining.min(Duration::from_secs(3))
+            };
+            match capture_stage(executable, source, pid, clipboard, temporary.path(), budget)? {
+                WorkerOutcome::Response(CaptureResponse::Captured { text, source }) => {
+                    ensure!(
+                        !text.trim().is_empty() && text.len() <= MAX_CAPTURE_BYTES,
+                        "Invalid capture response"
+                    );
+                    return Ok((text, source));
+                }
+                WorkerOutcome::Response(CaptureResponse::Unavailable) if !clipboard => continue,
+                WorkerOutcome::Response(CaptureResponse::Error { message }) => bail!("{message}"),
+                WorkerOutcome::Fault(status)
+                    if !clipboard
+                        && matches!(
+                            status.code().map(|code| code as u32),
+                            Some(0xc0000374 | 0xc0000005 | 0xc0000409)
+                        ) =>
+                {
+                    #[cfg(feature = "desktop")]
+                    log::warn!(
+                        "capture: UI Automation helper fault ({status}); trying a fresh clipboard helper"
+                    );
+                }
+                WorkerOutcome::TimedOut if !clipboard && Instant::now() < deadline => {
+                    #[cfg(feature = "desktop")]
+                    log::warn!(
+                        "capture: UI Automation helper timed out; trying a fresh clipboard helper"
+                    );
+                }
+                WorkerOutcome::TimedOut => bail!(
+                    "Selection capture timed out. Copy the text manually and use Capture clipboard."
+                ),
+                WorkerOutcome::Fault(status) => bail!(
+                    "Windows {} capture failed ({status}). Copy the text manually and use Capture clipboard.",
+                    if clipboard { "clipboard" } else { "selection" }
+                ),
+                WorkerOutcome::Response(CaptureResponse::Unavailable) => {
+                    bail!("Clipboard capture is unavailable")
+                }
+            }
+        }
+        bail!("Selection capture failed")
+    }
+    enum WorkerOutcome {
+        Response(CaptureResponse),
+        Fault(std::process::ExitStatus),
+        TimedOut,
+    }
+    fn capture_stage(
+        executable: &Path,
+        source: HWND,
+        pid: u32,
+        clipboard: bool,
+        directory: &Path,
+        budget: Duration,
+    ) -> Result<WorkerOutcome> {
+        let phase = if clipboard { "clipboard" } else { "uia" };
+        let result_path = directory.join(format!("{phase}.json"));
+        let diagnostics = directory.join(format!("{phase}.log"));
+        let deadline = Instant::now() + budget;
+        let mut child = Command::new(executable)
+            .arg(if clipboard {
+                "--capture-clipboard-selection"
+            } else {
+                "--capture-selection"
+            })
+            .arg((source.0 as isize).to_string())
+            .arg(pid.to_string())
+            .arg(unsafe { GetCurrentProcessId() }.to_string())
+            .arg(&result_path)
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(std::fs::File::create(&diagnostics)?))
+            .spawn()?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(25)),
+                outcome => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    log_capture_diagnostics(&diagnostics);
+                    if let Err(error) = outcome {
+                        return Err(error.into());
+                    }
+                    return Ok(WorkerOutcome::TimedOut);
+                }
+            }
+        };
+        log_capture_diagnostics(&diagnostics);
+        if !status.success() {
+            return Ok(WorkerOutcome::Fault(status));
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(result_path)?
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_RESPONSE_BYTES,
+            "Capture response is too large"
+        );
+        Ok(WorkerOutcome::Response(serde_json::from_slice(&bytes)?))
+    }
+    fn log_capture_diagnostics(path: &Path) {
+        #[cfg(feature = "desktop")]
+        if let Ok(log) = std::fs::read_to_string(path) {
+            // The helper reports stages, never selected text or app titles.
+            for line in log.lines().take(160) {
+                log::info!("{line}");
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        let _ = path;
+    }
+    struct BusyCapture;
+    impl Drop for BusyCapture {
+        fn drop(&mut self) {
+            BUSY.store(false, Ordering::SeqCst);
+        }
+    }
+    pub fn capture_async(source: isize) {
+        if BUSY.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let launched = thread::Builder::new()
+            .name("selection-capture".into())
+            .spawn(move || {
+                let _busy = BusyCapture;
+                let result = std::panic::catch_unwind(|| {
+                    let executable = std::env::current_exe()?;
+                    capture_worker(&executable, HWND(source as *mut _), Duration::from_secs(8))
+                });
+                match result {
+                    Ok(Ok((text, source))) => output(NativeEvent::Captured(text, source)),
+                    Ok(Err(error)) => output(NativeEvent::Attention(error.to_string())),
+                    Err(_) => output(NativeEvent::Attention(
+                        "Selection capture failed; your notes are unchanged.".into(),
+                    )),
+                }
+            });
+        if launched.is_err() {
+            BUSY.store(false, Ordering::SeqCst);
+            output(NativeEvent::Attention(
+                "Could not start selection capture.".into(),
+            ));
+        }
+    }
+    const TRAY_MESSAGE: u32 = WM_APP + 1;
+    unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        if msg == TRAY_MESSAGE && [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp.0 as u32)) {
+            output(NativeEvent::Show);
+            return LRESULT(0);
+        }
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+    pub fn configure_gestures(settings: &crate::model::Settings) {
+        if let Ok(mut taps) = TAPS
+            .get_or_init(|| Mutex::new(TapDetector::default()))
+            .lock()
+        {
+            taps.configure(
+                settings.double_shift,
+                settings.right_shift_toggle,
+                settings.shift_tap_interval_ms,
+                settings.shift_hold_limit_ms,
+            );
+        }
+    }
+    pub fn start(sender: Sender<NativeEvent>) {
+        let _ = SENDER.set(sender);
+        TAPS.get_or_init(|| Mutex::new(TapDetector::default()));
+        thread::spawn(|| unsafe {
+            let initial = GetForegroundWindow();
+            if !own(initial) {
+                PREVIOUS.store(initial.0 as isize, Ordering::Relaxed);
+            }
+            let module = GetModuleHandleW(None).unwrap_or_default();
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(tray_proc),
+                hInstance: HINSTANCE(module.0),
+                lpszClassName: w!("OpenCopperTray"),
+                ..Default::default()
+            };
+            RegisterClassW(&class);
+            let tray_window = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("OpenCopperTray"),
+                w!("OpenCopper tray"),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(HINSTANCE(module.0)),
+                None,
+            )
+            .ok();
+            let mut tray = NOTIFYICONDATAW::default();
+            if let Some(hwnd) = tray_window {
+                tray.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+                tray.hWnd = hwnd;
+                tray.uID = 1;
+                tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+                tray.uCallbackMessage = TRAY_MESSAGE;
+                tray.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+                let tip: Vec<u16> = "OpenCopper — click to open".encode_utf16().collect();
+                tray.szTip[..tip.len()].copy_from_slice(&tip);
+                let _ = Shell_NotifyIconW(NIM_ADD, &tray);
+            }
+            let hook =
+                SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(HINSTANCE(module.0)), 0);
+            if hook.is_err() {
+                panel::disable_restore();
+                output(NativeEvent::Status(
+                    "Double Shift is unavailable; use Ctrl+Shift+Space".into(),
+                ));
+            }
+            let mouse_hook =
+                SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(HINSTANCE(module.0)), 0);
+            if mouse_hook.is_err() {
+                panel::disable_restore();
+                output(NativeEvent::Status(
+                    "Focus return is unavailable; switch apps manually".into(),
+                ));
+            }
+            let foreground_hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            if RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x20).is_err() {
+                output(NativeEvent::Status(
+                    "Ctrl+Shift+Space is in use by another app".into(),
+                ));
+            }
+            if RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x20).is_err() {
+                output(NativeEvent::Status(
+                    "Ctrl+Alt+Space is in use by another app".into(),
+                ));
+            }
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                if msg.message == WM_HOTKEY {
+                    if msg.wParam.0 == 1 {
+                        output(NativeEvent::CaptureRequest(
+                            GetForegroundWindow().0 as isize,
+                        ));
+                    } else {
+                        output(NativeEvent::Show);
+                    }
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if let Ok(hook) = hook {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            if let Ok(hook) = mouse_hook {
+                let _ = UnhookWindowsHookEx(hook);
+            }
+            let _ = UnhookWinEvent(foreground_hook);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &tray);
+        });
+    }
+    pub fn is_focused() -> bool {
+        panel::is_focused(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _))
+    }
+    pub fn hide() {
+        panel::hide(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
+    pub fn show() {
+        panel::show(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
+    pub fn pin(enabled: bool) {
+        let hwnd = HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _);
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(if enabled {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    }),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+    pub fn paste() {
+        thread::spawn(|| {
+            let result = (|| -> Result<()> {
+                wait_modifiers()?;
+                let hwnd = HWND(PREVIOUS.load(Ordering::Relaxed) as *mut _);
+                ensure!(
+                    !hwnd.0.is_null() && unsafe { IsWindow(Some(hwnd)) }.as_bool() && !own(hwnd),
+                    "No previous app. Your note is copied; paste manually"
+                );
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                thread::sleep(Duration::from_millis(150));
+                ensure!(
+                    unsafe { GetForegroundWindow() } == hwnd,
+                    "Switch apps and paste manually; Windows blocked the focus change"
+                );
+                send_control(0x56)
+            })();
+            output(NativeEvent::Status(match result {
+                Ok(()) => "Pasted into your previous app".into(),
+                Err(e) => e.to_string(),
+            }));
+        });
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use windows::Win32::Foundation::RECT;
+        use windows::Win32::Graphics::Gdi::{
+            CloseEnhMetaFile, CreateBitmap, CreateEnhMetaFileW, GetBitmapBits, Rectangle,
+        };
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
+        };
+        #[test]
+        fn clipboard_objects_are_independent_and_bounded() {
+            unsafe {
+                let pixels = [0x00332211u32; 4];
+                let bitmap = CreateBitmap(2, 2, 1, 32, Some(pixels.as_ptr().cast()));
+                assert!(!bitmap.0.is_null());
+                let original = ClipboardData {
+                    format: 2,
+                    handle: HANDLE(bitmap.0),
+                };
+                let (copied, _) = duplicate_clipboard_data(2, original.handle, 1024).unwrap();
+                assert_ne!(copied.handle, original.handle);
+                let mut values = [0u32; 4];
+                assert_eq!(
+                    GetBitmapBits(
+                        windows::Win32::Graphics::Gdi::HBITMAP(copied.handle.0),
+                        16,
+                        values.as_mut_ptr().cast()
+                    ),
+                    16
+                );
+                assert!(values.iter().all(|value| value & 0x00ffffff == 0x00332211));
+                assert!(duplicate_clipboard_data(2, original.handle, 1).is_err());
+
+                let palette = LOGPALETTE {
+                    palVersion: 0x300,
+                    palNumEntries: 1,
+                    palPalEntry: [PALETTEENTRY {
+                        peRed: 23,
+                        peGreen: 45,
+                        peBlue: 67,
+                        peFlags: 0,
+                    }],
+                };
+                let palette = CreatePalette(&palette);
+                assert!(!palette.0.is_null());
+                let original = ClipboardData {
+                    format: 9,
+                    handle: HANDLE(palette.0),
+                };
+                let (copied, _) = duplicate_clipboard_data(9, original.handle, 1024).unwrap();
+                assert_ne!(copied.handle, original.handle);
+                let mut entries = [PALETTEENTRY::default()];
+                assert_eq!(
+                    GetPaletteEntries(HPALETTE(copied.handle.0), 0, Some(&mut entries)),
+                    1
+                );
+                assert_eq!(
+                    (entries[0].peRed, entries[0].peGreen, entries[0].peBlue),
+                    (23, 45, 67)
+                );
+
+                let dc = CreateEnhMetaFileW(None, None, None, None);
+                assert!(!dc.0.is_null());
+                assert!(Rectangle(dc, 1, 1, 10, 10).as_bool());
+                let metafile = CloseEnhMetaFile(dc);
+                assert!(!metafile.0.is_null());
+                let original = ClipboardData {
+                    format: 14,
+                    handle: HANDLE(metafile.0),
+                };
+                let (copied, _) = duplicate_clipboard_data(14, original.handle, 64 * 1024).unwrap();
+                assert_ne!(copied.handle, original.handle);
+                let mut a = vec![0; GetEnhMetaFileBits(metafile, None) as usize];
+                let mut b =
+                    vec![0; GetEnhMetaFileBits(HENHMETAFILE(copied.handle.0), None) as usize];
+                GetEnhMetaFileBits(metafile, Some(&mut a));
+                GetEnhMetaFileBits(HENHMETAFILE(copied.handle.0), Some(&mut b));
+                assert_eq!(a, b);
+            }
+        }
+        unsafe extern "system" fn procedure(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> LRESULT {
+            // Match the app's borderless client area and close-to-tray policy.
+            match msg {
+                WM_NCCALCSIZE if wp.0 != 0 => LRESULT(0),
+                WM_CLOSE => {
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_HIDE);
+                    }
+                    LRESULT(0)
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            }
+        }
+        fn pump_until(mut condition: impl FnMut() -> bool) {
+            let started = Instant::now();
+            unsafe {
+                while !condition() && started.elapsed() < Duration::from_secs(5) {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
+            assert!(condition(), "Native window action did not complete");
+        }
+        unsafe fn mouse_button(up: bool) {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: if up {
+                            MOUSEEVENTF_LEFTUP
+                        } else {
+                            MOUSEEVENTF_LEFTDOWN
+                        },
+                        ..Default::default()
+                    },
+                },
+            };
+            assert_eq!(
+                unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) },
+                1
+            );
+        }
+        #[test]
+        fn native_window_commands_minimize_restore_move_and_close() {
+            unsafe {
+                let instance = GetModuleHandleW(None).unwrap();
+                let class = w!("OpenCopperWindowActionCheck");
+                assert_ne!(
+                    RegisterClassW(&WNDCLASSW {
+                        hInstance: instance.into(),
+                        lpszClassName: class,
+                        lpfnWndProc: Some(procedure),
+                        ..Default::default()
+                    }),
+                    0
+                );
+                let hwnd = CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class,
+                    w!("OpenCopper window check"),
+                    WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
+                    100,
+                    100,
+                    360,
+                    640,
+                    None,
+                    None,
+                    Some(instance.into()),
+                    None,
+                )
+                .unwrap();
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let handle = hwnd.0 as isize;
+                window_action(handle, WindowAction::Minimize).unwrap();
+                pump_until(|| IsIconic(hwnd).as_bool());
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                window_action(handle, WindowAction::ToggleMaximize).unwrap();
+                pump_until(|| IsZoomed(hwnd).as_bool());
+                window_action(handle, WindowAction::ToggleMaximize).unwrap();
+                pump_until(|| !IsZoomed(hwnd).as_bool());
+                let mut before = RECT::default();
+                GetWindowRect(hwnd, &mut before).unwrap();
+                SetCursorPos(before.left + 100, before.top + 15).unwrap();
+                mouse_button(false);
+                window_action(handle, WindowAction::Move).unwrap();
+                let left = before.left;
+                let top = before.top;
+                let driver = thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(150));
+                    SetCursorPos(left + 180, top + 65).unwrap();
+                    thread::sleep(Duration::from_millis(100));
+                    mouse_button(true);
+                });
+                pump_until(|| {
+                    let mut after = RECT::default();
+                    GetWindowRect(hwnd, &mut after).unwrap();
+                    after.left != before.left || after.top != before.top
+                });
+                driver.join().unwrap();
+                window_action(handle, WindowAction::Close).unwrap();
+                pump_until(|| !IsWindowVisible(hwnd).as_bool());
+                DestroyWindow(hwnd).unwrap();
+                UnregisterClassW(class, Some(instance.into())).unwrap();
+            }
+        }
+    }
+}

@@ -1,0 +1,61 @@
+[package]
+name = "opencopper"
+version = "0.1.11"
+edition = "2024"
+license = "MIT"
+description = "A native, local Windows prompt backlog and scratchpad"
+default-run = "opencopper"
+
+[features]
+default = ["desktop"]
+desktop = ["dep:gpui", "dep:rfd", "dep:gpui-component", "dep:image", "dep:env_logger", "dep:log"]
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+directories = "6"
+tempfile = "3"
+gpui = { version = "=0.2.2", default-features = false, features = ["x11", "windows-runtime-shaders", "windows-full-client-area"], optional = true }
+rfd = { version = "0.15", optional = true }
+gpui-component = { version = "=0.5.1", optional = true }
+image = { version = "0.25", default-features = false, features = ["png"], optional = true }
+fs2 = "0.4"
+env_logger = { version = "0.11", optional = true }
+log = { version = "0.4", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem"] }
+
+[[bin]]
+name = "opencopper"
+path = "src/main.rs"
+required-features = ["desktop"]
+
+[[bin]]
+name = "opencopper-graphics-check"
+path = "src/bin/graphics-check.rs"
+required-features = ["desktop"]
+
+[patch.crates-io]
+gpui = { path = "vendor/gpui" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
+
+[[test]]
+name = "windows-capture"
+path = "tests/windows_capture.rs"
+harness = false
+
+[[test]]
+name = "windows-panel"
+path = "tests/windows_panel.rs"
+harness = false
