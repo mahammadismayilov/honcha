@@ -6,7 +6,7 @@ Independent software inspired by [Copper](https://shadcn.com/copper), not affili
 
 ## Run on Windows
 
-Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`. Version 0.1.11 is an optimized, self-contained native release build, cross-compiled in the cloud. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 11-capable graphics driver.
+Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`. Version 0.1.12 is an optimized, self-contained native release build, cross-compiled in the cloud. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 11-capable graphics driver.
 
 Quit the previous version with **Ctrl+Q** before starting this update.
 
@@ -52,7 +52,9 @@ On Windows, the unit suite also creates a disposable Win32 window and exercises 
 
 The headless storage/backup tests can also run with `cargo test --no-default-features --locked`. The native sketch PNG test is part of the full test suite.
 
-For a cross-compiled Windows build, run `python scripts/verify-windows.py path/to/opencopper.exe` before packaging. This checks the actual executable's manifest, embedded shader sources, memory compiler imports, and static CRT. It rejects `D3DCompileFromFile`, which would try to read shader files from the machine that built GPUI. The previous development ZIPs had a missing manifest and then a nonportable shader loader; 0.1.1 fixes both. The GPUI portability patch is documented in [vendor/gpui/OPENCOPPER-PATCH.md](vendor/gpui/OPENCOPPER-PATCH.md).
+For a cross-compiled Windows build, run `python scripts/verify-windows.py path/to/opencopper.exe` and `python scripts/verify-windows-icon.py path/to/opencopper.exe` before packaging. This checks the actual executable's manifest, embedded shader sources, memory compiler imports, and static CRT. It rejects `D3DCompileFromFile`, which would try to read shader files from the machine that built GPUI. The previous development ZIPs had a missing manifest and then a nonportable shader loader; 0.1.1 fixes both. The GPUI portability patch is documented in [vendor/gpui/OPENCOPPER-PATCH.md](vendor/gpui/OPENCOPPER-PATCH.md).
+
+The Windows executable, taskbar/windows, and tray use the supplied rose-gold pen artwork, embedded at ten sizes from 16 to 256 pixels. The original transparent PNG is preserved in `resources/windows/opencopper.png`.
 
 The UI follows Copper's compact search row, section dividers, pale rounded cards, blue selection outlines, and collapsed composer. The window has an opaque interior, alpha-composited 30-DIP corners, and a one-physical-pixel gray outline. DirectComposition blends the antialiased edge without a GDI window-region mask; no acrylic blur is used; note and composer radii are 18 DIP. Control hover fills use square slots clipped to the shared pill; individual buttons have no corner radius. Maximized windows use square edges. Note entry and selection, the composer toolbar, and settings/sketch panels use short transitions. Disabling Windows' client-area animations skips them. [Current screenshot](docs/screenshot.png), [settings](docs/settings-general.png), [shortcut help](docs/settings-shortcuts.png), and [animation recording](docs/animations.gif) are from the real GPUI app on Linux, which does not exercise Windows controls or its desktop compositor.
 

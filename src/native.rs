@@ -192,7 +192,7 @@ mod windows_impl {
                 WindowsAndMessaging::*,
             },
         },
-        core::{Interface, w},
+        core::{Interface, PCWSTR, w},
     };
     static SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
     static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
@@ -1069,7 +1069,9 @@ mod windows_impl {
                 tray.uID = 1;
                 tray.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 tray.uCallbackMessage = TRAY_MESSAGE;
-                tray.hIcon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+                tray.hIcon = LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(1 as _))
+                    .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+                    .unwrap_or_default();
                 let tip: Vec<u16> = "OpenCopper — click to open".encode_utf16().collect();
                 tray.szTip[..tip.len()].copy_from_slice(&tip);
                 let _ = Shell_NotifyIconW(NIM_ADD, &tray);

@@ -4116,10 +4116,11 @@ dependencies = [
 
 [[package]]
 name = "opencopper"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "directories",
+ "embed-resource",
  "env_logger",
  "fs2",
  "gpui",

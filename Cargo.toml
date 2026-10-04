@@ -1,6 +1,6 @@
 [package]
 name = "opencopper"
-version = "0.1.11"
+version = "0.1.12"
 edition = "2024"
 license = "MIT"
 description = "A native, local Windows prompt backlog and scratchpad"
@@ -59,3 +59,6 @@ harness = false
 name = "windows-panel"
 path = "tests/windows_panel.rs"
 harness = false
+
+[build-dependencies]
+embed-resource = "=3.0.11"
