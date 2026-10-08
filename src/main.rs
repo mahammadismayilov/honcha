@@ -279,7 +279,7 @@ struct Copper {
     section_open: bool,
     status: String,
     composer_open: bool,
-    expanded: HashSet<Uuid>,
+    collapsed: HashSet<Uuid>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
     sketch: Sketch,
@@ -293,7 +293,7 @@ impl Copper {
     fn new(store: Store, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let composer = cx.new(|cx| {
             InputState::new(window, cx)
-                .auto_grow(1, 6)
+                .auto_grow(1, 8)
                 .placeholder(draft_placeholder(&store))
         });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
@@ -391,7 +391,7 @@ impl Copper {
             section_open: false,
             status: String::new(),
             composer_open: false,
-            expanded: HashSet::new(),
+            collapsed: HashSet::new(),
             focus: cx.focus_handle(),
             _subscriptions: vec![subscription, composer_subscription],
             sketch: Sketch::default(),
@@ -765,7 +765,7 @@ impl Copper {
                 this.selected.remove(&id);
             }));
         let edit = n.text.clone();
-        let expanded = self.expanded.contains(&id);
+        let expanded = !self.collapsed.contains(&id);
         let view = cx.entity();
         let files = n
             .attachments
@@ -789,6 +789,7 @@ impl Copper {
             .collect::<Vec<_>>();
         div()
             .id(("note", index))
+            .flex_shrink_0()
             .group("note")
             .opacity(entrance)
             .relative()
@@ -919,8 +920,8 @@ impl Copper {
                         PopupMenuItem::new(if expanded { "Collapse" } else { "Expand" }).on_click(
                             move |_, _, cx| {
                                 expand_view.update(cx, |this, cx| {
-                                    if !this.expanded.insert(id) {
-                                        this.expanded.remove(&id);
+                                    if !this.collapsed.insert(id) {
+                                        this.collapsed.remove(&id);
                                     }
                                     cx.notify();
                                 });
@@ -1418,6 +1419,7 @@ impl Render for Copper {
                         .border_color(rgb(0xeef0f1))
                         .rounded(px(18.))
                         .min_h(px(60.))
+                        .flex_shrink_0()
                         .flex()
                         .flex_col()
                         .gap_2()
@@ -1566,6 +1568,25 @@ fn main() {
         theme.border = rgb(LINE).into();
         theme.muted_foreground = rgb(MUTED).into();
         theme.ring = rgb(ACCENT).into();
+        #[cfg(not(target_os = "macos"))]
+        cx.bind_keys([
+            KeyBinding::new(
+                "ctrl-home",
+                gpui_component::input::MoveToStart,
+                Some("Input"),
+            ),
+            KeyBinding::new("ctrl-end", gpui_component::input::MoveToEnd, Some("Input")),
+            KeyBinding::new(
+                "ctrl-shift-home",
+                gpui_component::input::SelectToStart,
+                Some("Input"),
+            ),
+            KeyBinding::new(
+                "ctrl-shift-end",
+                gpui_component::input::SelectToEnd,
+                Some("Input"),
+            ),
+        ]);
         cx.bind_keys([
             KeyBinding::new("ctrl-enter", SaveNote, Some("Copper")),
             KeyBinding::new("ctrl-c", CopyNotes, Some("Copper && !Input")),
