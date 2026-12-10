@@ -51,12 +51,6 @@ const WINDOW_RADIUS: f32 = 8.0;
 fn window_radius(maximized: bool) -> f32 {
     if maximized { 0.0 } else { WINDOW_RADIUS }
 }
-/// Concentric inner radius: a surface corner inset by `inset` from the
-/// matching window corner shares its arc center, so r_inner = r_outer −
-/// inset (floored at 0; past the outer arc's reach the corner is free).
-fn conc(outer: f32, inset: f32) -> f32 {
-    (outer - inset).max(0.0)
-}
 
 /// HWND of the Rune window, captured in `App::on_window`. The caption
 /// buttons drive the real Win32 window through `Native::window_action`,
@@ -761,6 +755,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         s.status = "Sketch panel lands in Phase 3.".into();
                     }),
                 )
+                .child(el().w(8.0))
                 .child(
                     el()
                         .key("save")
@@ -769,10 +764,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .radius(6.0)
                         .px(8.0)
                         .py(4.0)
-                        .fill(c(INK))
-                        .hover_fill(c("#3a4147"))
+                        .fill(c(ACCENT))
+                        .hover_fill(c("#0066d6"))
                         .on_press(|s: &mut State, tx: &mut Tx| s.save_note(tx))
-                        .child(text("Save ↵").font(type_::LABEL).color(c(CARD))),
+                        .child(text("Save ↵").font(type_::LABEL).color(Color::WHITE)),
                 ),
         );
     }
@@ -786,11 +781,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("composer-card")
                 .w_full()
                 .min_h(60.0)
-                // Top corners float mid-window (match the outer radius);
-                // bottom corners sit 12pt inside the window's bottom
-                // corners, so concentric: outer − 12 (floored at 0).
-                .corners([WINDOW_RADIUS, WINDOW_RADIUS, conc(outer, 12.0), conc(outer, 12.0)])
-                .clip_corners([WINDOW_RADIUS, WINDOW_RADIUS, conc(outer, 12.0), conc(outer, 12.0)])
+                // Uniform radius: the bottom corners sit 12pt inside the
+                // window corners — beyond the 8pt outer arc's sweep — so a
+                // smooth 8 stays concentric-safe (no arc interference).
+                .radius(WINDOW_RADIUS)
                 .fill(c(CARD))
                 .px(10.0)
                 .py(10.0)
