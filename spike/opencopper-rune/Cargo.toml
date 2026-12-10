@@ -1,0 +1,31 @@
+[package]
+name = "opencopper-rune-spike"
+version = "0.0.1"
+edition = "2024"
+license = "MIT"
+
+# Standalone spike package: deliberately detached from the opencopper root
+# package (which is not a workspace) so `cargo build` at the repo root
+# (the GPUI app) is unaffected.
+[workspace]
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = true }
+# Phase 1 proof: the GPUI app's framework-free crates compile into a Rune
+# app untouched. default-features=false drops gpui/gpui-component/rfd;
+# model.rs + native.rs (Win32) are the `--no-default-features` build.
+opencopper = { path = "../..", default-features = false }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+# Rune's forks, pinned to the same rev as the rune dependency above.
+# The patch list must be re-checked against Rune's root Cargo.toml on
+# every rev bump (scripts/check_rune_pins.py upstream).
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
+
+[profile.dev]
+debug = 0
