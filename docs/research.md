@@ -14,6 +14,6 @@ X's public profile and individual posts were accessible after the network restri
 
 ## Windows translation
 
-OpenCopper uses Rust, GPUI, and direct Win32/UI Automation calls. Default selection capture is Ctrl+Shift+Space, with optional double Shift. Ctrl+Alt+Space and a tray icon bring the companion window back. Selection capture tries UI Automation's TextPattern, then an explicit Ctrl+C with clipboard restoration. Source application titles are stored with captures. Nothing is collected continuously.
+OpenCopper uses Rust, Rune, and direct Win32/UI Automation calls. Default selection capture is Ctrl+Shift+Space, with optional double Shift. Ctrl+Alt+Space and a tray icon bring the companion window back. Selection capture tries UI Automation's TextPattern, then an explicit Ctrl+C with clipboard restoration. Source application titles are stored with captures. Nothing is collected continuously.
 
 The initial sketch editor implements pen, rectangles, ellipses, colors, undo, PNG attachments, and copying PNGs. Text annotations, customizable global key combinations, and the original drawing shortcut are not implemented in v0.1.

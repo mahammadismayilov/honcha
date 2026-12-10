@@ -1,0 +1,2571 @@
+//! OpenCopper desktop app (Rune UI).
+//!
+//! - Notes/search/composer over the framework-free `opencopper` lib
+//!   (model + Win32 native layer in the workspace-root crate).
+//! - Composer: multiline TextEdit (auto_grow 1-8, Ctrl+Enter submits),
+//!   File/Sketch/Save toolbar with animated reveal.
+//! - Context menus (header + note) via `Tx::popup_menu`; delete & import
+//!   confirmations via synchronous `MessageDialog`.
+//! - Sketch: vector strokes persisted to `sketch-draft.json`, PNG only on
+//!   Attach/Copy; detachable sketch window with fullscreen; right-drag pan,
+//!   wheel pan, pinch/Ctrl-wheel zoom.
+//! - Settings as a `shared_window` over the same State: live pin/gesture
+//!   toggles, backup export/import, open data folder.
+//! - Motion gated on `Native::animations_enabled()` (Windows client-area
+//!   animations setting), 180ms ease-out curves.
+//!
+//! Data dir: $OPENCOPPER_DATA_DIR if set, else the per-user local data dir
+//! via `directories::ProjectDirs` (same location the GPUI app used).
+
+#![forbid(unsafe_code)]
+
+use opencopper::{
+    model::{Attachment, Note, Store},
+    native::{Native, NativeEvent, WindowAction},
+};
+use rune::raw_window_handle::RawWindowHandle;
+use rune::tok::{self, type_};
+use rune::{
+    App, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El, FileDialogOptions,
+    GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods, Phase, PointerButton,
+    PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec, TextEdit, Titlebar,
+    Transition, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text,
+    text_input,
+};
+use rune_kit::{Markdown, MarkdownStyle};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use uuid::Uuid;
+
+const BG: &str = "#e5e8ea";
+const CARD: &str = "#f6f7f8";
+const INK: &str = "#262b2e";
+const MUTED: &str = "#858d93";
+const LINE: &str = "#d4d9dd";
+const WINDOW_BORDER: &str = "#b5bbc1";
+const ACCENT: &str = "#007aff";
+
+fn c(s: &str) -> Color {
+    rune::color::hex(s).expect("static hex colour")
+}
+
+/// Win11 default window corner radius; the window goes square when maximized.
+const WINDOW_RADIUS: f32 = 8.0;
+fn window_radius(maximized: bool) -> f32 {
+    if maximized { 0.0 } else { WINDOW_RADIUS }
+}
+
+/// HWND of the Rune window, captured in `App::on_window`. The caption
+/// buttons drive the real Win32 window through `Native::window_action`,
+/// exactly as the GPUI app's `window_action` helper does.
+static HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn window_action(action: WindowAction) {
+    let hwnd = HWND.load(Ordering::Relaxed);
+    if hwnd != 0
+        && let Err(error) = Native::window_action(hwnd, action)
+    {
+        eprintln!("opencopper: window action {action:?} failed: {error:#}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sketch (ported from the GPUI app's src/sketch.rs; canvas rendering is
+// Rune Shape strokes instead of GPUI PathBuilder, model/rasterizer same).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Stroke {
+    points: Vec<(f32, f32)>,
+    color: u32,
+    tool: Tool,
+}
+
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+enum Tool {
+    Pen,
+    Box,
+    Ellipse,
+}
+
+/// Vector sketch draft. Strokes live in normalized world coordinates
+/// (0..1 = the 960x640 export frame; panning may take them outside);
+/// PNG is rasterized only on Attach/Copy. Persisted as JSON in the
+/// data dir so the draft survives restarts.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct Sketch {
+    strokes: Vec<Stroke>,
+    tool: Tool,
+    color: u32,
+    /// View pan in world units (view-only; export ignores it).
+    #[serde(default)]
+    pan: (f32, f32),
+    /// View zoom: visible world width = 1/zoom of the export frame.
+    #[serde(default = "default_zoom")]
+    zoom: f32,
+    #[serde(skip)]
+    pan_start: (f32, f32),
+    /// Last measured canvas size in points (for wheel-delta conversion).
+    #[serde(skip)]
+    view_size: (f32, f32),
+    #[serde(skip)]
+    active: bool,
+}
+
+fn default_zoom() -> f32 {
+    1.0
+}
+
+impl Default for Sketch {
+    fn default() -> Self {
+        Self {
+            strokes: vec![],
+            tool: Tool::Pen,
+            color: 0x30363b,
+            pan: (0.0, 0.0),
+            zoom: 1.0,
+            pan_start: (0.0, 0.0),
+            view_size: (0.0, 0.0),
+            active: false,
+        }
+    }
+}
+
+impl Sketch {
+    fn down(&mut self, p: (f32, f32)) {
+        self.strokes.push(Stroke {
+            points: vec![p],
+            color: self.color,
+            tool: self.tool,
+        });
+        self.active = true;
+    }
+
+    fn moved(&mut self, p: (f32, f32)) {
+        if self.active
+            && let Some(s) = self.strokes.last_mut()
+            && s.points.len() < 10000
+        {
+            s.points.push(p);
+        }
+    }
+
+    /// Multiply zoom by `factor`, keeping the view-center world point fixed.
+    fn zoom_about_center(&mut self, factor: f32) {
+        let old = self.zoom;
+        let new = (old * factor).clamp(0.25, 8.0);
+        let center = (self.pan.0 + 0.5 / old, self.pan.1 + 0.5 / old);
+        self.zoom = new;
+        self.pan = (center.0 - 0.5 / new, center.1 - 0.5 / new);
+    }
+
+    fn raster(&self) -> image::RgbaImage {
+        let mut image = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
+        for stroke in &self.strokes {
+            let points = path_points(stroke);
+            let color = image::Rgba([
+                ((stroke.color >> 16) & 255) as u8,
+                ((stroke.color >> 8) & 255) as u8,
+                (stroke.color & 255) as u8,
+                255,
+            ]);
+            for pair in points.windows(2) {
+                let (x0, y0) = (pair[0].0 * 959., pair[0].1 * 639.);
+                let (x1, y1) = (pair[1].0 * 959., pair[1].1 * 639.);
+                let count = ((x1 - x0).abs().max((y1 - y0).abs()) as usize).max(1);
+                for i in 0..=count {
+                    let t = i as f32 / count as f32;
+                    let (x, y) = ((x0 + (x1 - x0) * t) as i32, (y0 + (y1 - y0) * t) as i32);
+                    for dx in -2..=2 {
+                        for dy in -2..=2 {
+                            if dx * dx + dy * dy <= 4
+                                && (0..960).contains(&(x + dx))
+                                && (0..640).contains(&(y + dy))
+                            {
+                                image.put_pixel((x + dx) as u32, (y + dy) as u32, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    fn png(&self) -> anyhow::Result<Vec<u8>> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        self.raster()
+            .write_to(&mut output, image::ImageFormat::Png)?;
+        Ok(output.into_inner())
+    }
+
+    fn rgba(&self) -> (u32, u32, Vec<u8>) {
+        let image = self.raster();
+        (960, 640, image.into_raw())
+    }
+
+    fn shape(&self) -> Shape {
+        let mut shape = Shape::new();
+        for stroke in &self.strokes {
+            let points = path_points(stroke);
+            if points.len() < 2 {
+                continue;
+            }
+            let scaled: Vec<[f32; 2]> = points
+                .iter()
+                .map(|(x, y)| {
+                    [
+                        (x - self.pan.0) * self.zoom * 960.0,
+                        (y - self.pan.1) * self.zoom * 640.0,
+                    ]
+                })
+                .collect();
+            let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
+            // ~2.5pt at canvas size, expressed in 960x640 view_box units.
+            shape = shape.stroke(scaled, 7.0, color);
+        }
+        shape.view_box(960.0, 640.0)
+    }
+}
+
+fn sketch_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("sketch-draft.json")
+}
+
+fn load_sketch(dir: &std::path::Path) -> Sketch {
+    std::fs::read_to_string(sketch_path(dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn path_points(s: &Stroke) -> Vec<(f32, f32)> {
+    let Some(a) = s.points.first().copied() else {
+        return vec![];
+    };
+    let b = s.points.last().copied().unwrap_or(a);
+    match s.tool {
+        Tool::Pen => {
+            if s.points.len() == 1 {
+                vec![a, (a.0 + 0.001, a.1 + 0.001)]
+            } else {
+                s.points.clone()
+            }
+        }
+        Tool::Box => vec![a, (b.0, a.1), b, (a.0, b.1), a],
+        Tool::Ellipse => (0..=64)
+            .map(|i| {
+                let angle = i as f32 / 64. * std::f32::consts::TAU;
+                (
+                    0.5 * (a.0 + b.0) + 0.5 * (b.0 - a.0) * angle.cos(),
+                    0.5 * (a.1 + b.1) + 0.5 * (b.1 - a.1) * angle.sin(),
+                )
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    General,
+    Shortcuts,
+}
+
+struct State {
+    store: Store,
+    native: Option<Native>,
+    cache: Option<ImageCache>,
+    settings_window: Option<WindowHandle>,
+    sketch_window: Option<WindowHandle>,
+    sketch_window_open: bool,
+    selected: HashSet<Uuid>,
+    collapsed: HashSet<Uuid>,
+    status: String,
+    search: TextEdit,
+    composer: TextEdit,
+    section_name: TextEdit,
+    composer_open: bool,
+    section_open: bool,
+    drawing_open: bool,
+    editing: Option<Uuid>,
+    pending: Vec<Attachment>,
+    show_done: bool,
+    all: bool,
+    /// Windows client-area animations setting (GPUI Motion gate).
+    animations: bool,
+    /// Notes that have mounted once (entrance fade only on first mount).
+    entered: HashSet<Uuid>,
+    sketch: Sketch,
+    settings_tab: SettingsTab,
+    settings_notice: String,
+}
+
+fn headless() -> bool {
+    std::env::args().any(|a| {
+        a.starts_with("--snap")
+            || a.starts_with("--tree")
+            || a.starts_with("--script")
+            || a.starts_with("--video")
+            || a.starts_with("--list-")
+            || a.starts_with("--inspect")
+            || a.starts_with("--playground")
+    })
+}
+
+fn data_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("OPENCOPPER_DATA_DIR") {
+        return PathBuf::from(dir);
+    }
+    directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper")
+        .map(|p| p.data_local_dir().to_owned())
+        .expect("No local data directory")
+}
+
+fn edit_with_caret_end(text: String) -> TextEdit {
+    let mut edit = TextEdit::new(text);
+    let end = edit.text.len();
+    edit.anchor = end;
+    edit.focus = end;
+    edit
+}
+
+fn init() -> State {
+    let store = Store::open(data_dir()).expect("opencopper: open store");
+    let status = String::new();
+    // Untouched by the framework: hotkey/tray/gesture thread from native.rs.
+    // Skipped headlessly so `--snap` runs never register hotkeys or a tray icon.
+    let native = if headless() {
+        None
+    } else {
+        let native = Native::start();
+        native.gestures(&store.data.settings);
+        native.pin(store.data.settings.always_on_top);
+        Some(native)
+    };
+    let sketch = load_sketch(&store.directory);
+    State {
+        store,
+        native,
+        cache: None,
+        settings_window: None,
+        sketch_window: None,
+        sketch_window_open: false,
+        selected: HashSet::new(),
+        collapsed: HashSet::new(),
+        status,
+        search: TextEdit::default(),
+        composer: TextEdit::default(),
+        section_name: TextEdit::default(),
+        composer_open: false,
+        section_open: false,
+        drawing_open: false,
+        editing: None,
+        pending: vec![],
+        show_done: false,
+        all: true,
+        animations: Native::animations_enabled(),
+        entered: HashSet::new(),
+        sketch,
+        settings_tab: SettingsTab::General,
+        settings_notice: String::new(),
+    }
+}
+
+fn setup_cache(s: &mut State, waker: Waker) {
+    s.cache = Some(ImageCache::new(waker));
+}
+
+impl State {
+    /// Port of GPUI `Copper::visible`: section -> note indices, store order.
+    fn visible(&self) -> HashMap<Uuid, Vec<usize>> {
+        let query = self.search.text.to_lowercase();
+        let mut grouped = HashMap::<Uuid, Vec<usize>>::new();
+        for (index, n) in self.store.data.notes.iter().enumerate() {
+            if (self.all
+                || !query.is_empty()
+                || n.section_id == self.store.data.settings.active_section)
+                && (self.show_done || !n.done)
+                && (query.is_empty()
+                    || format!(
+                        "{} {} {}",
+                        n.text,
+                        n.source,
+                        n.attachments
+                            .iter()
+                            .map(|a| a.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                    .to_lowercase()
+                    .contains(&query))
+            {
+                grouped.entry(n.section_id).or_default().push(index);
+            }
+        }
+        grouped
+    }
+
+    fn report(&mut self, result: anyhow::Result<()>, success: &str) {
+        self.status = match result {
+            Ok(()) => success.into(),
+            Err(e) => e.to_string(),
+        };
+    }
+
+    /// Port of GPUI `save`: new note or edit-in-place, then reset draft.
+    fn save_note(&mut self, tx: &mut Tx) {
+        let text = self.composer.text.clone();
+        let pending = self.pending.clone();
+        let result = if let Some(id) = self.editing {
+            self.store.change(|d| {
+                let n = d
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
+                anyhow::ensure!(
+                    !text.trim().is_empty() || !n.attachments.is_empty() || !pending.is_empty(),
+                    "A note cannot be empty"
+                );
+                n.text = text.trim().into();
+                n.attachments.extend(pending);
+                Ok(())
+            })
+        } else {
+            self.store
+                .add(text, String::new(), self.pending.clone())
+                .map(|_| ())
+        };
+        if result.is_ok() {
+            self.pending.clear();
+            self.editing = None;
+            self.composer_open = false;
+            self.composer = TextEdit::default();
+            tx.focus("root", false);
+        }
+        self.report(result, "Saved on this device.");
+    }
+
+    /// Port of GPUI `edit_note` (draft-dirty guard included).
+    fn edit_note(&mut self, id: Uuid, text: String, tx: &mut Tx) {
+        if self.editing != Some(id)
+            && (!self.composer.text.trim().is_empty() || !self.pending.is_empty())
+        {
+            self.status = "Save or clear your draft before editing another note.".into();
+            return;
+        }
+        self.editing = Some(id);
+        self.composer_open = true;
+        self.composer = edit_with_caret_end(text);
+        tx.focus("composer", false);
+    }
+
+    fn clear_draft(&mut self, tx: &mut Tx) {
+        self.editing = None;
+        self.composer_open = false;
+        self.pending.clear();
+        self.composer = TextEdit::default();
+        tx.focus("root", false);
+    }
+
+    fn copy_notes(&mut self, tx: &mut Tx) {
+        if self.selected.is_empty() {
+            return;
+        }
+        tx.copy(self.store.data.selected_text(&self.selected));
+        self.status = if self.selected.len() > 1 {
+            "Copied as a list."
+        } else {
+            "Copied."
+        }
+        .into();
+    }
+
+    fn copy_as_list(&mut self, tx: &mut Tx) {
+        let text = self
+            .store
+            .data
+            .notes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .map(|n| format!("- {}", n.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
+        self.status = "Copied as a list.".into();
+    }
+
+    fn send_notes(&mut self, tx: &mut Tx) {
+        if self.selected.is_empty() {
+            return;
+        }
+        self.copy_notes(tx);
+        match &self.native {
+            Some(native) => {
+                native.hide();
+                native.paste();
+            }
+            None => {
+                self.status = "Copied. Switch to your app and paste.".into();
+            }
+        }
+    }
+
+    fn merge_notes(&mut self) {
+        let result = self.store.merge(&self.selected);
+        if result.is_ok() {
+            self.selected.clear();
+        }
+        self.report(result, "Notes merged.");
+    }
+
+    fn mark_selected_done(&mut self, done: bool) {
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            for n in &mut d.notes {
+                if ids.contains(&n.id) {
+                    n.done = done;
+                }
+            }
+            Ok(())
+        });
+        self.selected.clear();
+        self.report(result, "");
+    }
+
+    fn move_selected(&mut self, section_id: Uuid) {
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            for n in &mut d.notes {
+                if ids.contains(&n.id) {
+                    n.section_id = section_id;
+                }
+            }
+            Ok(())
+        });
+        self.report(result, "Notes moved.");
+    }
+
+    fn delete_selected(&mut self, confirmed: bool) {
+        if !confirmed || self.selected.is_empty() {
+            return;
+        }
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            d.notes.retain(|n| !ids.contains(&n.id));
+            Ok(())
+        });
+        if result.is_ok() {
+            self.selected.clear();
+        }
+        self.report(result, "Notes deleted.");
+    }
+
+    fn capture_clipboard(&mut self, tx: &mut Tx) {
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            let text = content.text().to_string();
+            let result = if text.is_empty() {
+                Err(anyhow::anyhow!("Copy some text first"))
+            } else {
+                s.store.add(text, "Clipboard".into(), vec![]).map(|_| ())
+            };
+            s.report(result, "Captured from clipboard.");
+        });
+    }
+
+    fn attach_files(&mut self, tx: &mut Tx) {
+        let options = FileDialogOptions {
+            title: "Attach context to your prompt".into(),
+            ..Default::default()
+        };
+        tx.open_files(options, |s: &mut State, result, _tx| {
+            if let Ok(Some(paths)) = result {
+                for path in paths {
+                    match s.store.attach(&path) {
+                        Ok(a) => s.pending.push(a),
+                        Err(e) => s.status = e.to_string(),
+                    }
+                }
+            }
+        });
+    }
+
+    fn persist_sketch(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(&self.sketch) {
+            let _ = std::fs::write(sketch_path(&self.store.directory), text);
+        }
+    }
+
+    fn attach_sketch(&mut self) {
+        let result = (|| -> anyhow::Result<()> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let file = std::env::temp_dir().join(format!("opencopper-sketch-{nanos}.png"));
+            std::fs::write(&file, self.sketch.png()?)?;
+            let mut attachment = self.store.attach(&file)?;
+            attachment.name = "Sketch.png".into();
+            self.pending.push(attachment);
+            self.drawing_open = false;
+            Ok(())
+        })();
+        self.report(result, "Sketch attached to your draft.");
+    }
+
+    fn copy_sketch_image(&mut self, tx: &mut Tx) {
+        let (w, h, bytes) = self.sketch.rgba();
+        match &self.cache {
+            Some(cache) => {
+                let image = cache.rgba(w, h, bytes);
+                tx.copy_image(&image);
+                self.status = "Sketch copied. Paste into your prompt composer.".into();
+            }
+            None => {
+                self.status = "Image clipboard is available on Windows. Attach the sketch to save a PNG here.".into();
+            }
+        }
+    }
+
+    fn add_section(&mut self) {
+        let name = self.section_name.text.clone();
+        let result = self.store.section(name);
+        if result.is_ok() {
+            self.section_open = false;
+            self.all = true;
+            self.section_name = TextEdit::default();
+        }
+        self.report(result, "Section created.");
+    }
+
+    fn open_settings(&mut self) {
+        match &self.settings_window {
+            Some(handle) => handle.open(),
+            None => self.status = "Settings unavailable.".into(),
+        }
+    }
+
+    /// Pop the sketch out into its own window; the panel closes here and
+    /// the shared State keeps the strokes in sync across both surfaces.
+    /// Closing/docking the window reopens the panel (see sketch_on_close).
+    fn open_sketch_window(&mut self) {
+        match &self.sketch_window {
+            Some(handle) => {
+                self.sketch_window_open = true;
+                handle.open();
+                self.drawing_open = false;
+            }
+            None => self.status = "Sketch window unavailable.".into(),
+        }
+    }
+
+    fn toggle_pin(&mut self) {
+        let enabled = !self.store.data.settings.always_on_top;
+        let result = self.store.change(|data| {
+            data.settings.always_on_top = enabled;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.pin(enabled);
+        }
+        self.report(result, "Preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn toggle_double_shift(&mut self) {
+        let result = self.store.change(|data| {
+            data.settings.double_shift = !data.settings.double_shift;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.gestures(&self.store.data.settings);
+        }
+        self.report(result, "Shortcut preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn toggle_right_shift(&mut self) {
+        let result = self.store.change(|data| {
+            data.settings.right_shift_toggle = !data.settings.right_shift_toggle;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.gestures(&self.store.data.settings);
+        }
+        self.report(result, "Shortcut preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
+    fn escape_ladder(&mut self) -> bool {
+        if self.section_open || self.drawing_open {
+            self.section_open = false;
+            self.drawing_open = false;
+        } else if !self.selected.is_empty() {
+            self.selected.clear();
+        } else if let Some(native) = &self.native {
+            native.hide();
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn composer_is_open(&self) -> bool {
+        self.composer_open
+            || self.editing.is_some()
+            || !self.pending.is_empty()
+            || !self.composer.text.is_empty()
+    }
+
+    fn draft_placeholder(&self) -> String {
+        let section = self
+            .store
+            .data
+            .sections
+            .iter()
+            .find(|s| s.id == self.store.data.settings.active_section)
+            .map(|s| s.name.as_str())
+            .unwrap_or("Inbox");
+        format!("Add a note or a prompt ({section})")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+/// Window-wide capture (runs before focused routing, skipped during IME
+/// composition): quit, Escape ladder, and focus jumps work from anywhere.
+/// In the settings window only Ctrl+Q applies (its own capture closes on
+/// Escape); everything else belongs to that window's spec handler.
+fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(tx.window_key(), Some("settings") | Some("sketch")) {
+        if ev.is_command('q') {
+            tx.quit();
+            return true;
+        }
+        return false;
+    }
+    if ev.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) {
+        return s.escape_ladder();
+    }
+    if ev.is_command('k') {
+        tx.focus("search", false);
+        return true;
+    }
+    if ev.is_command('n') {
+        s.composer_open = true;
+        tx.focus("composer", false);
+        return true;
+    }
+    false
+}
+
+fn settings_key_capture(_s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        tx.close_window();
+        return true;
+    }
+    if ev.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    false
+}
+
+/// Fallback routing: keys a focused control passed up (or every key with no
+/// focus). Composer Ctrl+Enter never reaches here — the editor submits via
+/// `on_submit`. A focused editor likewise consumes its own Ctrl+C first.
+fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Enter) && ev.mods.cmd {
+        if s.selected.is_empty() {
+            return false;
+        }
+        s.send_notes(tx);
+        return true;
+    }
+    if ev.is_command('c') && !tx.text_focused() {
+        if s.selected.is_empty() {
+            return false;
+        }
+        s.copy_notes(tx);
+        return true;
+    }
+    if ev.is_command('m') && !tx.text_focused() {
+        s.merge_notes();
+        return true;
+    }
+    false
+}
+
+/// Drains the same `NativeEvent` channel the GPUI app polls every 100 ms.
+fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
+    let Some(native) = &s.native else {
+        return false;
+    };
+    let mut changed = false;
+    while let Ok(event) = native.events.try_recv() {
+        match event {
+            NativeEvent::Captured(text, source) => match s.store.add(text, source, vec![]) {
+                Ok(id) => {
+                    s.selected = HashSet::from([id]);
+                    s.status = "Captured to your active section.".into();
+                }
+                Err(e) => s.status = e.to_string(),
+            },
+            NativeEvent::CaptureRequest(source) => native.capture(source),
+            NativeEvent::Show => {
+                native.show();
+                s.composer_open = true;
+                tx.focus("composer", false);
+            }
+            NativeEvent::Toggle => {
+                if native.is_focused() {
+                    native.hide();
+                } else {
+                    native.show();
+                    s.composer_open = true;
+                    tx.focus("composer", false);
+                }
+            }
+            NativeEvent::Status(message) | NativeEvent::Attention(message) => {
+                s.status = message;
+            }
+        }
+        changed = true;
+    }
+    changed
+}
+
+// ---------------------------------------------------------------------------
+// Context menus
+// ---------------------------------------------------------------------------
+
+fn confirm_dialog(title: &str, detail: &str, ok: &str) -> bool {
+    // Synchronous modal, same blocking shape as GPUI's rfd MessageDialog.
+    MessageDialog::warning(title)
+        .detail(detail)
+        .ok_cancel(ok, "Cancel")
+        .show()
+        == Some(0)
+}
+
+fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
+    let Some(note) = s.store.data.notes.iter().find(|n| n.id == id).cloned() else {
+        return;
+    };
+    let done = note.done;
+    let expanded = !s.collapsed.contains(&id);
+    let selected_count = s.selected.len();
+    let mut move_menu = PopupMenu::new();
+    for section in &s.store.data.sections {
+        move_menu = move_menu.item(PopupItem::new(
+            format!("move-{}", section.id),
+            section.name.clone(),
+        ));
+    }
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("copy", "Copy"))
+        .item(PopupItem::new("copy-list", "Copy as List"))
+        .separator()
+        .item(PopupItem::new(
+            "toggle-done",
+            if done {
+                "Mark as Not Done"
+            } else {
+                "Mark as Done"
+            },
+        ))
+        .item(PopupItem::new(
+            "expand",
+            if expanded { "Collapse" } else { "Expand" },
+        ))
+        .separator()
+        .item(PopupItem::new("edit", "Edit"))
+        .item(PopupItem::new("merge", "Merge Notes").enabled(selected_count >= 2))
+        .item(PopupItem::new("send", "Send to Previous App"))
+        .submenu("Move to", move_menu)
+        .separator()
+        .item(PopupItem::new("delete", "Delete"));
+    tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked {
+        Some("copy") => s.copy_notes(tx),
+        Some("copy-list") => s.copy_as_list(tx),
+        Some("toggle-done") => s.mark_selected_done(!done),
+        Some("expand") => {
+            if !s.collapsed.insert(id) {
+                s.collapsed.remove(&id);
+            }
+        }
+        Some("edit") => {
+            let text = s
+                .store
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.text.clone())
+                .unwrap_or_default();
+            s.edit_note(id, text, tx);
+        }
+        Some("merge") => s.merge_notes(),
+        Some("send") => s.send_notes(tx),
+        Some(picked) if picked.starts_with("move-") => {
+            if let Ok(section_id) = picked["move-".len()..].parse::<Uuid>() {
+                s.move_selected(section_id);
+            }
+        }
+        Some("delete")
+            if confirm_dialog(
+                "Delete selected notes?",
+                "Attached files remain in your data folder. Export a backup if you want to keep these notes.",
+                "Delete",
+            ) =>
+        {
+            s.delete_selected(true);
+        }
+        _ => {}
+    });
+}
+
+fn open_header_menu(s: &mut State, press: PointerPress, tx: &mut Tx) {
+    let pin = s.store.data.settings.always_on_top;
+    let show_done = s.show_done;
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("settings", "Settings"))
+        .separator()
+        .item(PopupItem::new("new-section", "New section"))
+        .item(PopupItem::new("show-done", "Show completed notes").checked(show_done))
+        .item(PopupItem::new("capture", "Capture clipboard"))
+        .separator()
+        .item(PopupItem::new("pin", "Always on Top").checked(pin))
+        .item(PopupItem::new("hide", "Hide Window"))
+        .item(PopupItem::new("quit", "Quit OpenCopper"));
+    tx.popup_menu(
+        menu,
+        press,
+        |s: &mut State, picked, tx: &mut Tx| match picked {
+            Some("settings") => s.open_settings(),
+            Some("new-section") => {
+                s.section_open = true;
+                tx.focus("section-name", false);
+            }
+            Some("show-done") => {
+                s.show_done = !s.show_done;
+                s.selected.clear();
+            }
+            Some("capture") => s.capture_clipboard(tx),
+            Some("pin") => s.toggle_pin(),
+            Some("hide") => {
+                if let Some(native) = &s.native {
+                    native.hide();
+                }
+            }
+            Some("quit") => tx.quit(),
+            _ => {}
+        },
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Chrome components
+// ---------------------------------------------------------------------------
+
+fn small() -> tok::TextStyle {
+    tok::TextStyle::new(11.0, 400.0)
+}
+
+#[derive(Clone, Copy)]
+enum ChromeIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+    Search,
+}
+
+/// Vector chrome icons matching the GPUI app's canvas-drawn icons:
+/// 1.2pt strokes in a 14pt box, MUTED.
+fn chrome_icon(icon: ChromeIcon) -> El {
+    let stroke = c(MUTED);
+    let shape = match icon {
+        ChromeIcon::Minimize => {
+            Shape::new().line([3.0, 7.0], [11.0, 7.0], 1.2, LineCap::Butt, stroke)
+        }
+        ChromeIcon::Maximize => Shape::new().stroke(
+            [
+                [3.0, 3.0],
+                [11.0, 3.0],
+                [11.0, 11.0],
+                [3.0, 11.0],
+                [3.0, 3.0],
+            ],
+            1.2,
+            stroke,
+        ),
+        ChromeIcon::Restore => Shape::new()
+            .stroke(
+                [[3.0, 4.5], [9.5, 4.5], [9.5, 11.0], [3.0, 11.0], [3.0, 4.5]],
+                1.2,
+                stroke,
+            )
+            .stroke([[5.0, 2.0], [12.0, 2.0], [12.0, 9.0]], 1.2, stroke),
+        ChromeIcon::Close => Shape::new()
+            .line([4.0, 4.0], [10.0, 10.0], 1.2, LineCap::Butt, stroke)
+            .line([10.0, 4.0], [4.0, 10.0], 1.2, LineCap::Butt, stroke),
+        ChromeIcon::Search => {
+            let circle: Vec<[f32; 2]> = (0..=24)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 24.0;
+                    [6.0 + 4.0 * a.cos(), 6.0 + 4.0 * a.sin()]
+                })
+                .collect();
+            Shape::new().stroke(circle, 1.2, stroke).line(
+                [9.0, 9.0],
+                [13.0, 13.0],
+                1.2,
+                LineCap::Butt,
+                stroke,
+            )
+        }
+    };
+    canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
+}
+
+fn caption_button(icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
+    el().key(label)
+        .role("button")
+        .label(label)
+        .size(30.0, 30.0)
+        .center()
+        // Square hover slot; the pill's clip_rounded defines the outer curve,
+        // mirroring the GPUI shared-pill hover.
+        .hover_fill(c("#d5dade"))
+        .on_press(move |_s: &mut State| window_action(action))
+        .child(chrome_icon(icon))
+}
+
+fn caption_button_tx(
+    icon: ChromeIcon,
+    label: &'static str,
+    handler: impl Fn(&mut Tx) + 'static,
+) -> El {
+    el().key(label)
+        .role("button")
+        .label(label)
+        .size(30.0, 30.0)
+        .center()
+        .hover_fill(c("#d5dade"))
+        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
+        .child(chrome_icon(icon))
+}
+
+fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .radius(6.0)
+        .px(8.0)
+        .py(4.0)
+        .hover_fill(c("#dce1e5"))
+        .child(text(label).font(type_::LABEL).color(c(fg)))
+}
+
+// ---------------------------------------------------------------------------
+// Notes
+// ---------------------------------------------------------------------------
+
+fn note_card(note: &Note, selected: bool, collapsed: bool, animations: bool, entered: bool) -> El {
+    let id = note.id;
+    let done = note.done;
+    let check = el()
+        .key("check")
+        .role("button")
+        .label("Toggle done")
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .border(1.0, c(if done { ACCENT } else { MUTED }))
+        .fill(if done { c(ACCENT) } else { Color::TRANSPARENT })
+        .center()
+        .child(
+            text(if done { "✓" } else { "" })
+                .font(small())
+                .color(Color::WHITE),
+        )
+        .on_press(move |s: &mut State| {
+            let result = s.store.change(|d| {
+                if let Some(n) = d.notes.iter_mut().find(|n| n.id == id) {
+                    n.done = !n.done;
+                }
+                Ok(())
+            });
+            if result.is_ok() {
+                s.selected.remove(&id);
+            }
+        });
+    // Upstream's own tests render via MarkdownStyle (not build(&Kit)) with
+    // min_w(0) on the markdown element inside a width-constrained box.
+    let style = MarkdownStyle::neutral(false);
+    let markdown = Markdown::new(note.text.clone())
+        .render(&style)
+        .key(format!("md/{id}"))
+        .min_w(0.0);
+    let body_text = if collapsed {
+        el().key("body-text")
+            .w_full()
+            .min_w(0.0)
+            .max_h(54.0)
+            .clip_soft(0.0)
+            .child(markdown)
+    } else {
+        el().key("body-text").w_full().min_w(0.0).child(markdown)
+    };
+    let mut body = col()
+        .key("body")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0)
+        .child(body_text);
+    for attachment in &note.attachments {
+        let attachment_id = attachment.id.clone();
+        body = body.child(
+            el().key(format!("file/{}", attachment.id))
+                .role("button")
+                .label("Open attachment")
+                .radius(6.0)
+                .px(8.0)
+                .py(4.0)
+                .hover_fill(c("#dce1e5"))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Ok(path) = s.store.attachment_path(&attachment_id)
+                        && let Err(e) = tx.open_path(path)
+                    {
+                        s.status = e.to_string();
+                    }
+                })
+                .child(
+                    text(format!("↗ {}", attachment.name))
+                        .font(type_::LABEL)
+                        .color(c(ACCENT)),
+                ),
+        );
+    }
+    let mut card = el()
+        .key(format!("note/{id}"))
+        .role("button")
+        .label("Select note")
+        .w_full()
+        .radius(WINDOW_RADIUS)
+        .border(
+            2.0,
+            if selected {
+                c(ACCENT)
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .fill(c(CARD))
+        .px(12.0)
+        .py(9.0)
+        .child(row().w_full().gap(8.0).child(check).child(body))
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            let mods: Mods = tx.mods();
+            if mods.ctrl || mods.cmd {
+                if !s.selected.insert(id) {
+                    s.selected.remove(&id);
+                }
+            } else {
+                s.selected.clear();
+                s.selected.insert(id);
+            }
+        })
+        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+            if !s.selected.contains(&id) {
+                s.selected.clear();
+                s.selected.insert(id);
+            }
+            tx.focus("root", false);
+            open_note_menu(s, id, press, tx);
+        });
+    if animations {
+        // Selection border fade + collapse layout springs (GPUI Motion).
+        card = card.frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
+        if !entered {
+            card = card
+                .transition(Transition::offset(0.0, 4.0).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::tween(0.18, Easing::EASE_OUT),
+                    Curve::tween(0.18, Easing::EASE_OUT),
+                )
+                .on_mount(move |s: &mut State, _tx: &mut Tx| {
+                    s.entered.insert(id);
+                });
+        }
+    }
+    card
+}
+
+// ---------------------------------------------------------------------------
+// Sketch panel
+// ---------------------------------------------------------------------------
+
+fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) -> El {
+    let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
+        let mut b = text_button(key, label, INK);
+        if s.sketch.tool == tool {
+            b = b.fill(c("#dce1e5"));
+        }
+        b.on_press(move |s: &mut State| s.sketch.tool = tool)
+    };
+    let mut colors = row().key("sketch-colors").gap(8.0);
+    for (i, color) in [ACCENT, INK, "#64876d", "#557ab1", "#c05555"]
+        .iter()
+        .enumerate()
+    {
+        let hex = u32::from_str_radix(color.trim_start_matches('#'), 16).unwrap_or(0x007aff);
+        let active = s.sketch.color == hex;
+        colors = colors.child(
+            el().key(format!("color-{i}"))
+                .role("button")
+                .label("Sketch color")
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(c(color))
+                .border(
+                    2.0,
+                    if active {
+                        c(ACCENT)
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .on_press(move |s: &mut State| s.sketch.color = hex),
+        );
+    }
+    let canvas_el = canvas(s.sketch.shape())
+        .key("sketch-canvas")
+        .w_full()
+        .radius(WINDOW_RADIUS)
+        .fill(Color::WHITE)
+        .border(1.0, c(LINE))
+        .clip_rounded(WINDOW_RADIUS)
+        .cursor(Cursor::Crosshair)
+        .pointer_buttons([PointerButton::Secondary])
+        .on_drag(|s: &mut State, d, tx| match tx.button() {
+            PointerButton::Secondary => match d.phase {
+                Phase::Down => s.sketch.pan_start = s.sketch.pan,
+                Phase::Move => {
+                    s.sketch.pan = (
+                        s.sketch.pan_start.0 - d.dx / d.w.max(1.0) / s.sketch.zoom,
+                        s.sketch.pan_start.1 - d.dy / d.h.max(1.0) / s.sketch.zoom,
+                    );
+                }
+                Phase::Up => {
+                    if d.cancelled() {
+                        s.sketch.pan = s.sketch.pan_start;
+                    } else {
+                        s.persist_sketch();
+                    }
+                }
+            },
+            _ => {
+                let p = (
+                    (s.sketch.pan.0 + d.x / d.w.max(1.0) / s.sketch.zoom).clamp(-2.0, 3.0),
+                    (s.sketch.pan.1 + d.y / d.h.max(1.0) / s.sketch.zoom).clamp(-2.0, 3.0),
+                );
+                match d.phase {
+                    Phase::Down => s.sketch.down(p),
+                    Phase::Up => {
+                        s.sketch.moved(p);
+                        s.persist_sketch();
+                    }
+                    _ => s.sketch.moved(p),
+                }
+            }
+        })
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            s.sketch.view_size = (r[2], r[3]);
+        })
+        .on_wheel(|s: &mut State, ev, _tx| {
+            // Two-finger touchpad scroll (and mouse wheel over the canvas):
+            // content follows the fingers, so pan moves against the delta.
+            let (w, h) = if s.sketch.view_size.0 > 0.0 {
+                s.sketch.view_size
+            } else {
+                (384.0, 300.0)
+            };
+            s.sketch.pan.0 -= (ev.dx / w) / s.sketch.zoom;
+            s.sketch.pan.1 -= (ev.dy / h) / s.sketch.zoom;
+            if matches!(ev.phase, GesturePhase::Ended) {
+                s.persist_sketch();
+            }
+            true
+        })
+        .on_magnify(|s: &mut State, ev, _tx| {
+            // Trackpad pinch (and Ctrl+wheel): zoom about the view center.
+            s.sketch.zoom_about_center(1.0 + ev.delta);
+            if matches!(ev.phase, GesturePhase::Ended) {
+                s.persist_sketch();
+            }
+            true
+        });
+    let canvas_el = canvas_el
+        .grow(1.0)
+        .min_h(if in_window { 200.0 } else { 180.0 });
+    let mut panel = col()
+        .key("sketch-panel")
+        .w_full()
+        .gap(12.0)
+        .px(14.0)
+        .pb(14.0);
+    panel = panel.h_full();
+    if !in_window {
+        panel = panel.child(
+            row()
+                .w_full()
+                .gap(4.0)
+                .center_y()
+                .child(text("A quick sketch").font(type_::BODY).color(c(INK)))
+                .child(el().grow(1.0))
+                .child(
+                    text_button("sketch-popout", "Pop out", MUTED)
+                        .on_press(|s: &mut State| s.open_sketch_window()),
+                )
+                .child(
+                    text_button(
+                        "sketch-fullscreen",
+                        if fullscreen {
+                            "Exit fullscreen"
+                        } else {
+                            "Fullscreen"
+                        },
+                        MUTED,
+                    )
+                    .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
+                )
+                .child(
+                    text_button("close-sketch", "×", MUTED)
+                        .on_press(|s: &mut State| s.drawing_open = false),
+                ),
+        );
+    }
+    let mut panel = panel
+        .child(
+            row()
+                .key("sketch-tools")
+                .gap(4.0)
+                .child(tool_button("tool-pen", "Pen", Tool::Pen))
+                .child(tool_button("tool-box", "Box", Tool::Box))
+                .child(tool_button("tool-ellipse", "Circle", Tool::Ellipse))
+                .child(
+                    text_button("tool-undo", "Undo", MUTED).on_press(|s: &mut State| {
+                        s.sketch.strokes.pop();
+                        s.persist_sketch();
+                    }),
+                )
+                .child(
+                    text_button("tool-reset-view", "Reset view", MUTED).on_press(
+                        |s: &mut State| {
+                            s.sketch.pan = (0.0, 0.0);
+                            s.sketch.zoom = 1.0;
+                        },
+                    ),
+                ),
+        )
+        .child(colors)
+        .child(canvas_el)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text_button("copy-sketch", "Copy image", MUTED)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.copy_sketch_image(tx)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el().key("attach-sketch")
+                        .role("button")
+                        .label("Attach sketch")
+                        .radius(6.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .fill(c(INK))
+                        .hover_fill(c("#3a4147"))
+                        .on_press(|s: &mut State| s.attach_sketch())
+                        .child(text("Attach sketch").font(type_::LABEL).color(c(CARD))),
+                ),
+        );
+    if animations {
+        panel = panel
+            .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.18, Easing::EASE_OUT),
+                Curve::tween(0.18, Easing::EASE_OUT),
+            );
+    }
+    panel
+}
+
+// ---------------------------------------------------------------------------
+// Sketch window (detached shared window over the same State)
+// ---------------------------------------------------------------------------
+
+fn sketch_on_close(s: &mut State, _tx: &mut Tx) {
+    // Closing or docking the sketch window returns to the in-app panel.
+    s.drawing_open = true;
+}
+
+fn sketch_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
+    if visible {
+        s.sketch_window_open = true;
+    } else if s.sketch_window_open {
+        s.sketch_window_open = false;
+        s.drawing_open = true;
+    }
+}
+
+fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized = cx.is_maximized();
+    let fullscreen = cx.is_full_screen();
+    let outer = if fullscreen {
+        0.0
+    } else {
+        window_radius(maximized)
+    };
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    col()
+        .key("sketch-root")
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .border(0.5, c(WINDOW_BORDER))
+        .fill(c(BG))
+        .child(
+            row()
+                .key("sketch-window-header")
+                .window_drag()
+                .w_full()
+                .px(14.0)
+                .py(14.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("Sketch").font(type_::BODY).color(c(INK)))
+                .child(el().grow(1.0))
+                .child(
+                    text_button(
+                        "sketch-window-fullscreen",
+                        if fullscreen {
+                            "Exit fullscreen"
+                        } else {
+                            "Fullscreen"
+                        },
+                        MUTED,
+                    )
+                    .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
+                )
+                .child(text_button("sketch-dock", "Dock", MUTED).on_press(
+                    |s: &mut State, tx: &mut Tx| {
+                        s.drawing_open = true;
+                        tx.close_window();
+                    },
+                ))
+                .child(
+                    row()
+                        .key("sketch-caption-pill")
+                        .radius(15.0)
+                        .clip_rounded(15.0)
+                        .fill(c(CARD))
+                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| {
+                            tx.minimize()
+                        }))
+                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                            tx.toggle_maximized()
+                        }))
+                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                            tx.close_window()
+                        })),
+                ),
+        )
+        .child(
+            el().key("sketch-window-body")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(sketch_panel(s, fullscreen, true, s.animations)),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Settings window (shared state with the primary window)
+// ---------------------------------------------------------------------------
+
+fn settings_group(title: &str, rows: Vec<El>) -> El {
+    let mut g = col()
+        .key(format!("group-{title}"))
+        .w_full()
+        .radius(WINDOW_RADIUS)
+        .fill(c(CARD))
+        .px(16.0)
+        .py(12.0)
+        .gap(4.0)
+        .child(text(title).font(small()).color(c(MUTED)));
+    for row_el in rows {
+        g = g.child(row_el);
+    }
+    g
+}
+
+fn toggle_row(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    enabled: bool,
+    handler: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let knob = el().size(14.0, 14.0).radius(7.0).fill(Color::WHITE);
+    let track = row()
+        .key("track")
+        .w(34.0)
+        .h(20.0)
+        .radius(10.0)
+        .fill(if enabled { c(ACCENT) } else { c("#c5cbd0") })
+        .px(3.0)
+        .center_y()
+        .child(if enabled {
+            row().w_full().child(el().grow(1.0)).child(knob)
+        } else {
+            row().w_full().child(knob)
+        });
+    row()
+        .key(key)
+        .w_full()
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label).font(type_::BODY).color(c(INK)))
+                .child(text(description).font(small()).color(c(MUTED))),
+        )
+        .child(
+            el().key(format!("{key}-switch"))
+                .role("button")
+                .label(label)
+                .hover_fill(c("#d5dade"))
+                .radius(10.0)
+                .on_press(handler)
+                .child(track),
+        )
+}
+
+fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized = cx.is_maximized();
+    let outer = window_radius(maximized);
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    let settings = &s.store.data.settings;
+
+    let general = col()
+        .key("settings-general")
+        .w_full()
+        .gap(16.0)
+        .child(settings_group(
+            "Window",
+            vec![toggle_row(
+                "pin",
+                "Always on top",
+                "Keep your notes above other windows.",
+                settings.always_on_top,
+                |s: &mut State, _tx| s.toggle_pin(),
+            )],
+        ))
+        .child(settings_group(
+            "Capture shortcuts",
+            vec![
+                toggle_row(
+                    "double-shift",
+                    "Double-tap Left Shift",
+                    "Capture selected text from another app.",
+                    settings.double_shift,
+                    |s: &mut State, _tx| s.toggle_double_shift(),
+                ),
+                toggle_row(
+                    "right-shift",
+                    "Double-tap Right Shift",
+                    "Show or hide your notes window.",
+                    settings.right_shift_toggle,
+                    |s: &mut State, _tx| s.toggle_right_shift(),
+                ),
+            ],
+        ))
+        .child(settings_group(
+            "Backups",
+            vec![
+                el()
+                    .key("backup-note")
+                    .pb(8.0)
+                    .child(
+                        text("Notes stay on this device. Backups include attachments.")
+                            .font(small())
+                            .color(c(MUTED)),
+                    ),
+                row()
+                    .key("backup-actions")
+                    .gap(8.0)
+                    .child(
+                        el()
+                            .key("export")
+                            .role("button")
+                            .label("Export backup")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let options = FileDialogOptions {
+                                    title: "Export OpenCopper backup".into(),
+                                    file_name: Some("OpenCopper-backup.json".into()),
+                                    ..Default::default()
+                                };
+                                tx.save_file(options, |s: &mut State, result, _tx| {
+                                    let r = match result {
+                                        Ok(Some(path)) => s.store.export(&path),
+                                        Ok(None) => Ok(()),
+                                        Err(e) => Err(anyhow::anyhow!(e.to_string())),
+                                    };
+                                    s.report(r, "Backup exported, including attachments.");
+                                    s.settings_notice = s.status.clone();
+                                });
+                            })
+                            .child(text("Export backup").font(type_::LABEL).color(c(INK))),
+                    )
+                    .child(
+                        el()
+                            .key("import")
+                            .role("button")
+                            .label("Restore backup")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let options = FileDialogOptions {
+                                    title: "Restore OpenCopper backup".into(),
+                                    filters: vec![("OpenCopper backup".into(), vec!["json".into()])],
+                                    ..Default::default()
+                                };
+                                tx.open_files(options, |s: &mut State, result, _tx| {
+                                    if let Ok(Some(paths)) = result
+                                        && let Some(path) = paths.first()
+                                    {
+                                        let path = path.clone();
+                                        if confirm_dialog(
+                                            "Restore OpenCopper backup?",
+                                            "Replace your current notes? Your previous notes file will remain as notes.json.bak. Export a full backup first to preserve attachments separately.",
+                                            "Restore",
+                                        ) {
+                                            let r = s.store.import(&path);
+                                            if r.is_ok()
+                                                && let Some(native) = &s.native
+                                            {
+                                                native.gestures(&s.store.data.settings);
+                                            }
+                                            s.report(r, "Backup restored.");
+                                            s.settings_notice = s.status.clone();
+                                        }
+                                    }
+                                });
+                            })
+                            .child(text("Restore backup").font(type_::LABEL).color(c(INK))),
+                    )
+                    .child(
+                        el()
+                            .key("data-folder")
+                            .role("button")
+                            .label("Open data folder")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                let dir = s.store.directory.clone();
+                                if let Err(e) = tx.open_path(dir) {
+                                    s.status = e.to_string();
+                                    s.settings_notice = s.status.clone();
+                                }
+                            })
+                            .child(text("Open data folder").font(type_::LABEL).color(c(INK))),
+                    ),
+            ],
+        ))
+        .child(text("Changes are saved automatically. No account or telemetry.").font(small()).color(c(MUTED)));
+
+    let shortcuts = col()
+        .key("settings-shortcuts")
+        .w_full()
+        .gap(16.0)
+        .child(settings_group(
+            "Keyboard shortcuts",
+            [
+                ("Capture selected text", "Ctrl + Shift + Space"),
+                ("Show notes", "Ctrl + Alt + Space"),
+                ("Save draft / send selection", "Ctrl + Enter"),
+                ("Copy selected notes", "Ctrl + C"),
+                ("Merge selected notes", "Ctrl + M"),
+                ("Search notes", "Ctrl + K"),
+                ("New note", "Ctrl + N"),
+                ("Dismiss / hide notes", "Esc"),
+            ]
+            .iter()
+            .map(|(label, keys)| {
+                row()
+                    .key(format!("shortcut-{label}"))
+                    .w_full()
+                    .py(12.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(el().grow(1.0).min_w(0.0).child(text(*label).font(type_::BODY).color(c(INK))))
+                    .child(
+                        el()
+                            .radius(6.0)
+                            .fill(c(BG))
+                            .px(8.0)
+                            .py(4.0)
+                            .child(text(*keys).font(small()).color(c(MUTED))),
+                    )
+            })
+            .collect(),
+        ))
+        .child(
+            text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
+                .font(small())
+                .color(c(MUTED)),
+        );
+
+    let tab_button = |key: &'static str, label: &'static str, tab: SettingsTab| {
+        let active = s.settings_tab == tab;
+        el().key(key)
+            .role("button")
+            .label(label)
+            .radius(6.0)
+            .px(12.0)
+            .py(8.0)
+            .fill(if active { c(CARD) } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut State| s.settings_tab = tab)
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(c(if active { INK } else { MUTED })),
+            )
+    };
+
+    let content = match s.settings_tab {
+        SettingsTab::General => general,
+        SettingsTab::Shortcuts => shortcuts,
+    };
+
+    let mut root = col()
+        .key("settings-root")
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .border(0.5, c(WINDOW_BORDER))
+        .fill(c(BG))
+        .child(
+            row()
+                .key("settings-header")
+                .window_drag()
+                .w_full()
+                .px(24.0)
+                .pt(20.0)
+                .pb(16.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text("⚙")
+                        .font(tok::TextStyle::new(20.0, 400.0))
+                        .color(c(MUTED)),
+                )
+                .child(
+                    text("Settings")
+                        .font(tok::TextStyle::new(20.0, 400.0))
+                        .color(c(INK)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("settings-caption-pill")
+                        .radius(15.0)
+                        .clip_rounded(15.0)
+                        .fill(c(CARD))
+                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| {
+                            tx.minimize()
+                        }))
+                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                            tx.toggle_maximized()
+                        }))
+                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                            tx.close_window()
+                        })),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-tabs")
+                .w_full()
+                .px(24.0)
+                .pb(16.0)
+                .gap(8.0)
+                .child(tab_button("tab-general", "General", SettingsTab::General))
+                .child(tab_button(
+                    "tab-shortcuts",
+                    "Shortcuts",
+                    SettingsTab::Shortcuts,
+                )),
+        )
+        .child(
+            el().key("settings-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .px(24.0)
+                        .pb(20.0)
+                        .child(content)
+                        .scroll(ScrollSpec::default())
+                        .shrink()
+                        .min_h(0.0),
+                ),
+        );
+    if !s.settings_notice.is_empty() {
+        root = root.child(
+            el().key("settings-notice-wrap")
+                .w_full()
+                .px(24.0)
+                .pb(16.0)
+                .child(
+                    text(s.settings_notice.clone())
+                        .font(small())
+                        .color(c(MUTED)),
+                ),
+        );
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Primary view
+// ---------------------------------------------------------------------------
+
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized = cx.is_maximized();
+    let outer = window_radius(maximized);
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+
+    let search_field = text_input(&s.search, type_::BODY)
+        .key("search")
+        .label("Search notes")
+        .placeholder("Search", c(MUTED))
+        .color(c(INK))
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .on_edit(|s: &mut State| &mut s.search)
+        .on_input_change(|s: &mut State, _| {
+            s.selected.clear();
+        });
+
+    // Header: search pill + settings gear + caption pill. The row is the
+    // titlebar band: `.window_drag()` moves the window (and double-click
+    // maximizes) while interactive children keep their presses.
+    let header = row()
+        .key("header")
+        .window_drag()
+        .w_full()
+        .px(14.0)
+        .py(14.0)
+        .gap(6.0)
+        .center_y()
+        .on_secondary_press(|s: &mut State, press, tx: &mut Tx| {
+            open_header_menu(s, press, tx);
+        })
+        .child(
+            row()
+                .key("search-pill")
+                .grow(1.0)
+                .h(30.0)
+                .radius(15.0)
+                .fill(c(CARD))
+                .px(10.0)
+                .gap(7.0)
+                .center_y()
+                .child(chrome_icon(ChromeIcon::Search))
+                .child(search_field),
+        )
+        .child(
+            el().key("settings-button")
+                .role("button")
+                .label("Settings")
+                .size(30.0, 30.0)
+                .radius(15.0)
+                .fill(c(CARD))
+                .center()
+                .child(text("⚙").font(type_::BODY).color(c(MUTED)))
+                .on_press(|s: &mut State| s.open_settings()),
+        )
+        .child(
+            row()
+                .key("caption-pill")
+                .radius(15.0)
+                .clip_rounded(15.0)
+                .fill(c(CARD))
+                .child(caption_button(
+                    ChromeIcon::Minimize,
+                    "Minimize",
+                    WindowAction::Minimize,
+                ))
+                .child(caption_button(
+                    maximized_icon,
+                    "Maximize",
+                    WindowAction::ToggleMaximize,
+                ))
+                .child(caption_button(
+                    ChromeIcon::Close,
+                    "Close",
+                    WindowAction::Close,
+                )),
+        );
+
+    let section_row = el()
+        .key("section-row-wrap")
+        .w_full()
+        .px(12.0)
+        .pb(12.0)
+        .child(
+            row()
+                .key("section-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text_input(&s.section_name, type_::BODY)
+                        .key("section-name")
+                        .label("Section name")
+                        .placeholder("Section name", c(MUTED))
+                        .color(c(INK))
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.section_name)
+                        .on_submit(|s: &mut State, _tx| s.add_section()),
+                )
+                .child(
+                    text_button("save-section", "Add", INK)
+                        .on_press(|s: &mut State, _tx: &mut Tx| s.add_section()),
+                ),
+        );
+
+    let visible = s.visible();
+    let mut notes = col().key("notes").w_full().gap(9.0).px(14.0).pb(14.0);
+    for section in &s.store.data.sections {
+        let section_id = section.id;
+        notes = notes.child(
+            row()
+                .key(format!("section/{}", section.id))
+                .w_full()
+                .px(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().role("button")
+                        .label("Set active section")
+                        .on_press(move |s: &mut State| {
+                            let _ = s.store.change(|d| {
+                                d.settings.active_section = section_id;
+                                Ok(())
+                            });
+                            s.all = true;
+                        })
+                        .child(
+                            text(section.name.to_uppercase())
+                                .font(type_::SECTION)
+                                .color(c(MUTED)),
+                        ),
+                )
+                .child(el().grow(1.0).h(1.0).fill(c(LINE))),
+        );
+        if let Some(indices) = visible.get(&section.id) {
+            for &index in indices {
+                let note = &s.store.data.notes[index];
+                notes = notes.child(note_card(
+                    note,
+                    s.selected.contains(&note.id),
+                    s.collapsed.contains(&note.id),
+                    s.animations,
+                    s.entered.contains(&note.id),
+                ));
+            }
+        }
+    }
+    let notes_viewport = el()
+        .key("notes-viewport")
+        .grow(1.0)
+        .min_h(0.0)
+        .w_full()
+        .child(if s.drawing_open {
+            sketch_panel(s, cx.is_full_screen(), false, s.animations)
+        } else {
+            notes.scroll(ScrollSpec::default()).shrink().min_h(0.0)
+        });
+
+    // Composer: port of the GPUI card — circle marker + field, clear-draft
+    // and pending attachments when dirty, File/Sketch/Save toolbar when open.
+    // The toolbar wrapper is always mounted and animates height/opacity
+    // (180ms ease-out, GPUI Motion parity) when animations are enabled.
+    let composer_open = s.composer_is_open();
+    let placeholder = s.draft_placeholder();
+    let composer_field = auto_grow(
+        text_input(&s.composer, type_::BODY)
+            .key("composer")
+            .label("Note or prompt")
+            .placeholder(placeholder, c(MUTED))
+            .color(c(INK))
+            .w_full()
+            .return_inserts_newline(true)
+            .on_edit(|s: &mut State| &mut s.composer)
+            .on_submit(|s: &mut State, tx: &mut Tx| s.save_note(tx))
+            .on_focus_change(|s: &mut State, focused: bool, _tx: &mut Tx| {
+                if focused {
+                    s.composer_open = true;
+                }
+            }),
+        1,
+        8,
+    );
+    let mut composer_col = col().key("composer-col").w_full().gap(8.0).child(
+        row()
+            .w_full()
+            .gap(4.0)
+            .center_y()
+            .child(el().size(16.0, 16.0).radius(8.0).border(1.0, c(MUTED)))
+            .child(el().grow(1.0).min_w(0.0).child(composer_field)),
+    );
+    if s.editing.is_some() || !s.pending.is_empty() || !s.composer.text.is_empty() {
+        composer_col = composer_col.child(
+            el().key("clear-draft-wrap").child(
+                text_button("clear-draft", "Clear draft", MUTED)
+                    .on_press(|s: &mut State, tx: &mut Tx| s.clear_draft(tx)),
+            ),
+        );
+    }
+    for attachment in &s.pending {
+        composer_col = composer_col.child(
+            text(format!("↗ {}", attachment.name))
+                .font(small())
+                .color(c(ACCENT)),
+        );
+    }
+    // Always-mounted wrapper: height/opacity animate between states
+    // (GPUI Motion: 180ms ease-out, continuous retarget, clipped).
+    let mut toolbar_wrap = el()
+        .key("composer-toolbar-wrap")
+        .w_full()
+        .h(if composer_open { 28.0 } else { 0.0 })
+        .clip_soft(0.0)
+        .child(
+            row()
+                .key("composer-toolbar")
+                .w_full()
+                .h(28.0)
+                .center_y()
+                .child(
+                    text_button("attach", "+ File", MUTED)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.attach_files(tx)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text_button("sketch", "Sketch", MUTED).on_press(|s: &mut State| {
+                        s.drawing_open = true;
+                    }),
+                )
+                .child(el().w(8.0))
+                .child(
+                    el().key("save")
+                        .role("button")
+                        .label("Save note")
+                        .radius(6.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .fill(c(ACCENT))
+                        .hover_fill(c("#0066d6"))
+                        .on_press(|s: &mut State, tx: &mut Tx| s.save_note(tx))
+                        .child(text("Save ↵").font(type_::LABEL).color(Color::WHITE)),
+                ),
+        );
+    if s.animations {
+        toolbar_wrap = toolbar_wrap
+            .opacity(if composer_open { 1.0 } else { 0.0 })
+            .frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
+    }
+    composer_col = composer_col.child(toolbar_wrap);
+    let composer = el().key("composer-wrap").w_full().px(14.0).pb(12.0).child(
+        el().key("composer-card")
+            .w_full()
+            .min_h(60.0)
+            // Uniform radius: the bottom corners sit 12pt inside the
+            // window corners — beyond the 8pt outer arc's sweep — so a
+            // smooth 8 stays concentric-safe (no arc interference).
+            .radius(WINDOW_RADIUS)
+            .fill(c(CARD))
+            .px(10.0)
+            .py(10.0)
+            .child(composer_col),
+    );
+
+    let mut root = col()
+        .key("root")
+        .focusable(true)
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .border(0.5, c(WINDOW_BORDER))
+        .fill(c(BG))
+        .child(header);
+    if s.section_open {
+        root = root.child(section_row);
+    }
+    root = root.child(notes_viewport);
+    if !s.status.is_empty() {
+        root = root.child(
+            el().key("status-wrap").w_full().px(12.0).pb(8.0).child(
+                el().w_full()
+                    .radius(8.0)
+                    .fill(c("#dce2e6"))
+                    .px(12.0)
+                    .py(8.0)
+                    .child(text(s.status.clone()).font(small()).color(c(INK))),
+            ),
+        );
+    }
+    root.child(composer)
+}
+
+fn main() {
+    // Identical to the GPUI app: the capture-helper process must exit before
+    // any window/store/framework initialization.
+    if Native::run_capture_helper() {
+        return;
+    }
+    // Single-instance guard (same lock file as the GPUI app used).
+    let _instance_lock = {
+        let directory = data_dir();
+        let _ = std::fs::create_dir_all(&directory);
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(directory.join("instance.lock"))
+            .expect("opencopper: instance lock file");
+        if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
+            MessageDialog::error("OpenCopper is already running")
+                .detail("Press Ctrl+Alt+Space or click the tray icon to open it.")
+                .show();
+            return;
+        }
+        lock
+    };
+    let spec = AppSpec {
+        min_size: Some((320.0, 500.0)),
+        families: ("Segoe UI", "Consolas"),
+        poll: Some(poll_events),
+        on_key: Some(on_key),
+        setup: Some(setup_cache),
+        scenes: &[
+            ("selected-first", |s: &mut State| {
+                if let Some(id) = s.store.data.notes.first().map(|n| n.id) {
+                    s.selected.insert(id);
+                }
+            }),
+            ("composer-open", |s: &mut State| {
+                s.composer_open = true;
+                s.composer = edit_with_caret_end("A draft prompt\nwith a second line".into());
+            }),
+            ("search-filtered", |s: &mut State| {
+                s.search = TextEdit::new("collect".to_string());
+            }),
+            ("markdown-demo", |s: &mut State| {
+                let _ = s.store.add(
+                    "# Release notes\n\nSome **bold**, `code`, and [a link](https://opencode.ai).\n\n- item one\n- [ ] task item\n\n```rust\nfn main() {}\n```".into(),
+                    String::new(),
+                    vec![],
+                );
+            }),
+            ("sketch-open", |s: &mut State| {
+                s.drawing_open = true;
+                s.sketch.strokes.push(Stroke {
+                    points: vec![(0.08, 0.62), (0.32, 0.30), (0.55, 0.55), (0.88, 0.38)],
+                    color: 0x262b2e,
+                    tool: Tool::Pen,
+                });
+                s.sketch.strokes.push(Stroke {
+                    points: vec![(0.62, 0.18), (0.84, 0.72)],
+                    color: 0x007aff,
+                    tool: Tool::Box,
+                });
+            }),
+        ],
+        ..AppSpec::new("OpenCopper", (360.0, 640.0), init, view)
+    };
+    let sec_spec = SharedWindowSpec::new(
+        "settings",
+        "OpenCopper Settings",
+        (480.0, 620.0),
+        settings_view,
+    )
+    .min_size((380.0, 420.0))
+    .titlebar(Titlebar::new(66.0).controls(false))
+    .options(
+        WindowOptions::default()
+            .transparent(true)
+            .visible(false)
+            .min_size((380.0, 420.0)),
+    )
+    .keep_running()
+    .on_key_capture(settings_key_capture);
+    let sketch_spec = SharedWindowSpec::new(
+        "sketch",
+        "OpenCopper Sketch",
+        (720.0, 560.0),
+        sketch_window_view,
+    )
+    .min_size((480.0, 360.0))
+    .titlebar(Titlebar::new(58.0).controls(false))
+    .options(
+        WindowOptions::default()
+            .transparent(true)
+            .visible(false)
+            .min_size((480.0, 360.0)),
+    )
+    .keep_running()
+    .on_key_capture(settings_key_capture)
+    .on_close(sketch_on_close)
+    .on_visibility(sketch_on_visibility);
+    let mut app = App::new(spec);
+    let settings_handle = app.shared_window(sec_spec);
+    let sketch_handle = app.shared_window(sketch_spec);
+    app.titlebar(Titlebar::new(58.0).controls(false))
+        .window_options(
+            WindowOptions::default()
+                .transparent(true)
+                .min_size((320.0, 500.0)),
+        )
+        // Close hides (the notes window is summoned again by hotkey/tray);
+        // keep_running keeps the process — and its Native threads — alive.
+        .keep_running()
+        .on_close_request(|_s: &mut State, _tx: &mut Tx| {
+            Native::hide_current();
+            CloseResponse::Defer
+        })
+        .on_key_capture(on_key_capture)
+        .on_window(|window| {
+            let bound = window.with_raw_handle(|handle| {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    let hwnd = win32.hwnd.get();
+                    HWND.store(hwnd, Ordering::Relaxed);
+                    Native::bind_window(hwnd);
+                    eprintln!("opencopper: bound HWND {hwnd:#x}");
+                    true
+                } else {
+                    false
+                }
+            });
+            if bound != Ok(true) {
+                eprintln!("opencopper: no Win32 handle available (headless or non-Windows)");
+            }
+        })
+        .init(move || {
+            let mut s = init();
+            s.settings_window = Some(settings_handle.clone());
+            s.sketch_window = Some(sketch_handle.clone());
+            s
+        })
+        .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "opencopper-rune-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ))
+    }
+
+    fn test_state() -> State {
+        let mut store = Store::open(test_dir()).unwrap();
+        let _a = store
+            .add("Alpha note".into(), String::new(), vec![])
+            .unwrap();
+        let b = store
+            .add("Beta collect this".into(), String::new(), vec![])
+            .unwrap();
+        store
+            .change(|d| {
+                d.notes.iter_mut().find(|n| n.id == b).unwrap().done = true;
+                Ok(())
+            })
+            .unwrap();
+        State {
+            store,
+            native: None,
+            cache: None,
+            settings_window: None,
+            sketch_window: None,
+            sketch_window_open: false,
+            selected: HashSet::new(),
+            collapsed: HashSet::new(),
+            status: String::new(),
+            search: TextEdit::default(),
+            composer: TextEdit::default(),
+            section_name: TextEdit::default(),
+            composer_open: false,
+            section_open: false,
+            drawing_open: false,
+            editing: None,
+            pending: vec![],
+            show_done: false,
+            all: true,
+            animations: true,
+            entered: HashSet::new(),
+            sketch: Sketch::default(),
+            settings_tab: SettingsTab::General,
+            settings_notice: String::new(),
+        }
+    }
+
+    fn visible_ids(s: &State) -> Vec<Uuid> {
+        let grouped = s.visible();
+        let mut ids = Vec::new();
+        for section in &s.store.data.sections {
+            if let Some(indices) = grouped.get(&section.id) {
+                ids.extend(indices.iter().map(|&i| s.store.data.notes[i].id));
+            }
+        }
+        ids
+    }
+
+    #[test]
+    fn done_notes_hidden_until_show_done() {
+        let mut s = test_state();
+        assert_eq!(visible_ids(&s).len(), 1);
+        s.show_done = true;
+        assert_eq!(visible_ids(&s).len(), 2);
+    }
+
+    #[test]
+    fn search_matches_text_case_insensitively() {
+        let mut s = test_state();
+        s.show_done = true;
+        s.search = TextEdit::new("COLLECT".to_string());
+        let ids = visible_ids(&s);
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            s.store
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == ids[0])
+                .unwrap()
+                .text,
+            "Beta collect this"
+        );
+    }
+
+    #[test]
+    fn save_new_note_clears_draft() {
+        let mut s = test_state();
+        let before = s.store.data.notes.len();
+        s.composer = edit_with_caret_end("  A fresh prompt  ".into());
+        s.composer_open = true;
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.notes.len(), before + 1);
+        assert_eq!(s.store.data.notes.last().unwrap().text, "A fresh prompt");
+        assert!(s.composer.text.is_empty());
+        assert!(!s.composer_open);
+        assert_eq!(s.status, "Saved on this device.");
+    }
+
+    #[test]
+    fn save_empty_draft_reports_error() {
+        let mut s = test_state();
+        let before = s.store.data.notes.len();
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.notes.len(), before);
+        assert_eq!(s.status, "Write a note or attach a file first");
+    }
+
+    #[test]
+    fn edit_note_roundtrip_and_dirty_guard() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        let original = s.store.data.notes[0].text.clone();
+        s.edit_note(id, original, &mut Tx::default());
+        assert_eq!(s.editing, Some(id));
+        assert_eq!(s.composer.text, "Alpha note");
+        // Dirty draft blocks editing a different note.
+        let other = s.store.data.notes[1].id;
+        s.edit_note(other, "Beta collect this".into(), &mut Tx::default());
+        assert_eq!(s.editing, Some(id));
+        assert!(s.status.contains("Save or clear"));
+        // Saving applies the edit.
+        s.composer = edit_with_caret_end("Alpha edited".into());
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.notes[0].text, "Alpha edited");
+        assert_eq!(s.editing, None);
+    }
+
+    #[test]
+    fn escape_ladder_clears_then_unconsumed_headless() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        assert!(s.escape_ladder());
+        assert!(s.selected.is_empty());
+        // Nothing selected and no Native (headless): not consumed.
+        assert!(!s.escape_ladder());
+    }
+
+    #[test]
+    fn escape_ladder_closes_panels_first() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.drawing_open = true;
+        assert!(s.escape_ladder());
+        assert!(!s.drawing_open);
+        assert!(s.selected.contains(&id), "selection survives panel close");
+    }
+
+    #[test]
+    fn delete_requires_confirmation() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.delete_selected(false);
+        assert_eq!(s.store.data.notes.len(), 2);
+        s.delete_selected(true);
+        assert_eq!(s.store.data.notes.len(), 1);
+        assert!(s.selected.is_empty());
+        assert_eq!(s.status, "Notes deleted.");
+    }
+
+    #[test]
+    fn move_and_mark_done_selected() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.mark_selected_done(true);
+        assert!(s.store.data.notes[0].done);
+        assert!(s.selected.is_empty());
+        s.selected.insert(id);
+        s.store.section("Archive".into()).unwrap();
+        let new_section = s.store.data.sections.last().unwrap().id;
+        s.move_selected(new_section);
+        assert_eq!(s.store.data.notes[0].section_id, new_section);
+        assert_eq!(s.status, "Notes moved.");
+    }
+
+    #[test]
+    fn sketch_zoom_about_center_keeps_center_fixed() {
+        let mut sketch = Sketch::default();
+        sketch.zoom_about_center(2.0);
+        assert_eq!(sketch.zoom, 2.0);
+        assert_eq!(sketch.pan, (0.25, 0.25));
+        // World point at view center stays at view center after zooming.
+        assert_eq!(sketch.pan.0 + 0.5 / sketch.zoom, 0.5);
+        sketch.zoom_about_center(100.0);
+        assert_eq!(sketch.zoom, 8.0, "zoom clamps");
+    }
+
+    #[test]
+    fn sketch_draft_persists_as_vector_json() {
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sketch = Sketch::default();
+        sketch.down((0.1, 0.2));
+        sketch.moved((0.9, 0.8));
+        sketch.pan = (0.25, -0.1);
+        std::fs::write(sketch_path(&dir), serde_json::to_string(&sketch).unwrap()).unwrap();
+        let loaded = load_sketch(&dir);
+        assert_eq!(loaded.strokes.len(), 1);
+        assert_eq!(loaded.strokes[0].points.len(), 2);
+        assert_eq!(loaded.strokes[0].points[0], (0.1, 0.2));
+        assert_eq!(loaded.pan, (0.25, -0.1));
+        assert!(!loaded.active);
+    }
+
+    #[test]
+    fn sketch_png_contains_the_drawing() {
+        let mut sketch = Sketch {
+            color: 0xad653f,
+            ..Sketch::default()
+        };
+        sketch.down((0.1, 0.5));
+        sketch.moved((0.9, 0.5));
+        let png = sketch.png().unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (960, 640));
+        assert_ne!(
+            image.get_pixel(480, 319),
+            &image::Rgba([255, 255, 255, 255])
+        );
+        let (w, h, raw) = sketch.rgba();
+        assert_eq!((w, h), (960, 640));
+        assert_eq!(raw.len(), 960 * 640 * 4);
+    }
+}

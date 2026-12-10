@@ -4,13 +4,10 @@ OpenCopper's UI and native integration are an independent Rust implementation. N
 
 Core dependencies:
 
-- GPUI 0.2.2 — Zed Industries, Apache-2.0. Vendored with an OpenCopper Windows portability patch; its original license and a description of the changes are under `vendor/gpui`.
-- GPUI Component 0.5.1 — Longbridge contributors, Apache-2.0. Provides native text input and Markdown components; its optional webview feature is not enabled.
+- Rune and rune-kit — Anomaly (the OpenCode team), MIT. Native GPU-rendered UI framework, pinned by git revision in Cargo.toml (see `LICENSES/Rune-MIT.txt`). Five patched forks are pinned at the same revision in the workspace-root `[patch.crates-io]`: winit (Apache-2.0), wgpu-hal (MIT or Apache-2.0), naga (MIT or Apache-2.0), parley_engine (Apache-2.0 or MIT), sctk-adwaita (MIT).
 - windows-rs — Microsoft and contributors, MIT / Apache-2.0.
-- image, serde, serde_json, directories, uuid, tempfile, anyhow, env_logger — their respective contributors, MIT and/or Apache-2.0.
-- rfd — MIT.
+- image, serde, serde_json, directories, uuid, tempfile, anyhow — their respective contributors, MIT and/or Apache-2.0.
 - fs2 — MIT / Apache-2.0.
-- raw-window-handle — MIT / Apache-2.0 / Zlib.
 
 Full dependency versions are recorded in Cargo.lock. `cargo metadata --locked` contains each package's declared license and source location. The Apache-2.0 license is included under LICENSES. Source and license files for downloaded dependencies are available in the Cargo registry cache.
 

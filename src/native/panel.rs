@@ -119,11 +119,8 @@ pub fn hide(hwnd: HWND) {
                 return;
             }
             unsafe {
-                if GetForegroundWindow() != target.hwnd()
-                    && !SetForegroundWindow(target.hwnd()).as_bool()
-                {
-                    #[cfg(feature = "desktop")]
-                    log::warn!("Windows declined panel focus restoration");
+                if GetForegroundWindow() != target.hwnd() {
+                    let _ = SetForegroundWindow(target.hwnd());
                 }
             }
         });

@@ -878,19 +878,8 @@ mod windows_impl {
                         && matches!(
                             status.code().map(|code| code as u32),
                             Some(0xc0000374 | 0xc0000005 | 0xc0000409)
-                        ) =>
-                {
-                    #[cfg(feature = "desktop")]
-                    log::warn!(
-                        "capture: UI Automation helper fault ({status}); trying a fresh clipboard helper"
-                    );
-                }
-                WorkerOutcome::TimedOut if !clipboard && Instant::now() < deadline => {
-                    #[cfg(feature = "desktop")]
-                    log::warn!(
-                        "capture: UI Automation helper timed out; trying a fresh clipboard helper"
-                    );
-                }
+                        ) => {}
+                WorkerOutcome::TimedOut if !clipboard && Instant::now() < deadline => {}
                 WorkerOutcome::TimedOut => bail!(
                     "Selection capture timed out. Copy the text manually and use Capture clipboard."
                 ),
@@ -944,7 +933,6 @@ mod windows_impl {
                 outcome => {
                     let _ = child.kill();
                     let _ = child.wait();
-                    log_capture_diagnostics(&diagnostics);
                     if let Err(error) = outcome {
                         return Err(error.into());
                     }
@@ -952,7 +940,6 @@ mod windows_impl {
                 }
             }
         };
-        log_capture_diagnostics(&diagnostics);
         if !status.success() {
             return Ok(WorkerOutcome::Fault(status));
         }
@@ -965,17 +952,6 @@ mod windows_impl {
             "Capture response is too large"
         );
         Ok(WorkerOutcome::Response(serde_json::from_slice(&bytes)?))
-    }
-    fn log_capture_diagnostics(path: &Path) {
-        #[cfg(feature = "desktop")]
-        if let Ok(log) = std::fs::read_to_string(path) {
-            // The helper reports stages, never selected text or app titles.
-            for line in log.lines().take(160) {
-                log::info!("{line}");
-            }
-        }
-        #[cfg(not(feature = "desktop"))]
-        let _ = path;
     }
     struct BusyCapture;
     impl Drop for BusyCapture {

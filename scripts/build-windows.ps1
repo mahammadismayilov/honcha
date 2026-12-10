@@ -32,10 +32,9 @@ try {
 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\opencopper.exe dist\OpenCopper.exe
-Copy-Item target\release\opencopper-graphics-check.exe dist\OpenCopper-Graphics-Check.exe
 Copy-Item README.md, LICENSE, THIRD_PARTY.md dist
 Copy-Item LICENSES dist -Recurse -Force
-Compress-Archive -Path dist\OpenCopper.exe, dist\OpenCopper-Graphics-Check.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\OpenCopper-windows-x64.zip -Force
+Compress-Archive -Path dist\OpenCopper.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\OpenCopper-windows-x64.zip -Force
 & ./scripts/test-windows-package.ps1 -Archive dist\OpenCopper-windows-x64.zip
 Get-FileHash dist\OpenCopper-windows-x64.zip -Algorithm SHA256
 Write-Host 'Built dist\OpenCopper-windows-x64.zip. Extract the ZIP and run OpenCopper.exe.'

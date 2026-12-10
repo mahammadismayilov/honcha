@@ -1,18 +1,18 @@
 # OpenCopper
 
-A native Windows companion for AI-assisted work. Save useful answers, collect context, and queue the prompts you want to try next. Built in **Rust with GPUI**, with direct Win32 and UI Automation integration. No Electron, browser runtime, account, sync, or telemetry.
+A native Windows companion for AI-assisted work. Save useful answers, collect context, and queue the prompts you want to try next. Built in **Rust with Rune** (the native GPU UI framework by the OpenCode team), with direct Win32 and UI Automation integration. No Electron, browser runtime, account, sync, or telemetry.
 
 Independent software inspired by [Copper](https://shadcn.com/copper), not affiliated with its creator. See [the research notes](docs/research.md) for the product demo and creator posts used to establish the workflow.
 
 ## Run on Windows
 
-Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`. Version 0.1.13 is an optimized, self-contained native release build, cross-compiled in the cloud. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 11-capable graphics driver.
+Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`. Version 0.2.0 is an optimized, self-contained native release build. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 12-capable graphics driver.
 
 Quit the previous version with **Ctrl+Q** before starting this update.
 
-The release build can be produced with the included PowerShell script or GitHub Actions workflow. Those run the graphics initialization and first-render checks from an extracted package. The cloud environment is Linux; Wine provides additional execution checks, but capture, focus switching, shortcuts, tray behavior, and window controls still need testing on a real Windows desktop.
+The release build can be produced with the included PowerShell script or GitHub Actions workflow (`windows-2025` runner, MSVC), which also renders the extracted package headlessly as a first-render check. Capture, focus switching, shortcuts, tray behavior, and window controls still need testing on a real Windows desktop — the interactive suites in `tests/windows-panel.rs` and `tests/windows-capture.rs` cover the Win32 paths there.
 
-If startup fails, `startup.log` in the local data directory records the framework diagnostics, and the error dialog now shows the complete error chain. Run the bundled `OpenCopper-Graphics-Check.exe` for a separate check of Direct3D, DirectWrite, and all 16 embedded shaders. It writes `OpenCopper-graphics-report.txt` beside the executable and does not open your notes.
+If startup fails, run the executable from a terminal: Rune prints framework diagnostics and the error chain to stderr.
 
 ## Use it
 
@@ -36,9 +36,9 @@ Install [Rust](https://rustup.rs) and Visual Studio Build Tools with **Desktop d
 ./scripts/build-windows.ps1
 ```
 
-The script activates Visual C++ tooling, runs tests, builds the release executables, checks the embedded Common Controls v6 manifest using the SDK's `mt.exe`, creates the ZIP, then runs graphics initialization and a native first-render test from the extracted package with disposable notes. It stops on failures. The pinned Rust toolchain and `Cargo.lock` make dependency resolution repeatable. The embedded-source rendering path does not need FXC at build or runtime.
+The script activates Visual C++ tooling, runs tests, builds the release executable, checks the embedded Common Controls v6 manifest using the SDK's `mt.exe`, creates the ZIP, then extracts it and renders the packaged app headlessly (`scripts/test-windows-package.ps1`) with disposable notes. It stops on failures. The pinned Rust toolchain and `Cargo.lock` make dependency resolution repeatable; the Rune framework and its five patched forks are pinned by git revision (see the workspace-root `Cargo.toml`).
 
-For development, run `cargo run --locked` in Developer PowerShell. GPU rendering is native GPUI/Direct3D on Windows. Neither installation nor runtime uses a webview.
+For development, run `cargo run --locked` in Developer PowerShell. GPU rendering is native Rune/wgpu (Direct3D 12 on Windows). Neither installation nor runtime uses a webview.
 
 ## Development checks
 
@@ -48,19 +48,19 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --check
 ```
 
-On Windows, the unit suite also creates a disposable Win32 window and exercises minimize, maximize, restore, drag, and close commands. That regression check needs an interactive desktop. It never opens your notes.
+On Windows, the `windows-panel` suite creates disposable Win32 windows and exercises minimize, maximize, restore, drag, and close commands. That regression check needs an interactive desktop. It never opens your notes.
 
-The headless storage/backup tests can also run with `cargo test --no-default-features --locked`. The native sketch PNG test is part of the full test suite.
+The storage/backup unit tests run headlessly in the workspace unit suite (`cargo test --workspace --lib --bins --locked`). The native sketch PNG test is part of the unit suite.
 
-For a cross-compiled Windows build, run `python scripts/verify-windows.py path/to/opencopper.exe` and `python scripts/verify-windows-icon.py path/to/opencopper.exe` before packaging. This checks the actual executable's manifest, embedded shader sources, memory compiler imports, and static CRT. It rejects `D3DCompileFromFile`, which would try to read shader files from the machine that built GPUI. The previous development ZIPs had a missing manifest and then a nonportable shader loader; 0.1.1 fixes both. The GPUI portability patch is documented in [vendor/gpui/OPENCOPPER-PATCH.md](vendor/gpui/OPENCOPPER-PATCH.md).
+Packaging is verified by `scripts/test-windows-package.ps1`, which extracts the ZIP and renders the packaged app headlessly (`--snap`) with disposable notes. The executable embeds its icon and Common Controls v6 manifest via `build.rs` (`embed-resource`); the build script's `mt.exe` check validates the embedded manifest in the produced binary.
 
 The Windows executable, taskbar/windows, and tray use the supplied rose-gold pen artwork, embedded at ten sizes from 16 to 256 pixels. The original transparent PNG is preserved in `resources/windows/opencopper.png`.
 
 Notes show their full text by default; use the context menu to collapse a note. The composer grows to eight lines and then scrolls. Enter adds a newline, Ctrl+Enter saves, and Ctrl+Home / Ctrl+End move through a long draft.
 
-The UI follows Copper's compact search row, section dividers, pale rounded cards, blue selection outlines, and collapsed composer. The window has an opaque interior, alpha-composited 30-DIP corners, and a one-physical-pixel gray outline. DirectComposition blends the antialiased edge without a GDI window-region mask; no acrylic blur is used; note and composer radii are 18 DIP. Control hover fills use square slots clipped to the shared pill; individual buttons have no corner radius. Maximized windows use square edges. Note entry and selection, the composer toolbar, and settings/sketch panels use short transitions. Disabling Windows' client-area animations skips them. [Current screenshot](docs/screenshot.png), [settings](docs/settings-general.png), [shortcut help](docs/settings-shortcuts.png), and [animation recording](docs/animations.gif) are from the real GPUI app on Linux, which does not exercise Windows controls or its desktop compositor.
+The UI follows Copper's compact search row, section dividers, pale rounded cards, blue selection outlines, and collapsed composer. The window has an opaque interior, Win11-default 8-DIP corners (square when maximized), and a one-physical-pixel gray outline, drawn on Rune's transparent custom-titlebar frame; note and composer radii match the window radius family (8 DIP). Control hover fills use square slots clipped to the shared pill; individual buttons have no corner radius. Maximized windows use square edges. Note entry and selection, the composer toolbar, and settings/sketch panels use short transitions, skipped when Windows client-area animations are disabled. [Current screenshot](docs/screenshot.png) and [settings](docs/settings-general.png) are headless renders of the real Rune app; Windows controls and the desktop compositor still need a real Windows desktop to validate.
 
-This cloud workspace includes Rust, the Windows cross-build tools/SDK, and Linux graphics prerequisites under `/workspace`. Source `. scripts/cloud-env.sh` before building here. Use the existing checkout; cloud tasks already provide isolation and do not need a Git worktree. Linux supports the native UI and manual clipboard capture; automatic selection capture and app-switching integration are Windows-specific. A Linux virtual display can validate UI interactions but does not validate Windows behavior. `scripts/smoke-settings.py` exercises separate-window lifecycle, saved preferences, draft preservation, and header section creation; `scripts/smoke-desktop.py` exercises notes and sketches; `scripts/smoke-window-controls.py` exercises rendered chrome under X11 with a window manager. `cargo test --test windows-capture` on an interactive Windows desktop exercises Unicode selection capture from a separate Win32 app, clipboard restoration, empty selections, worker failure, timeout, and recovery. Set `OPENCOPPER_CAPTURE_APP_EXE` to an absolute release executable path to exercise that executable’s helper entry point.
+Windows is the target platform. Rune's headless tooling (`--snap`, `--script`, `--tree`) drives UI verification without a display server; it does not validate Windows behavior. `cargo test --locked --test windows-panel` on an interactive Windows desktop exercises the native panel commands (separate-window lifecycle, settings ownership, draft preservation). `cargo test --locked --test windows-capture` on an interactive Windows desktop exercises Unicode selection capture from a separate Win32 app, clipboard restoration, empty selections, worker failure, timeout, and recovery. Set `OPENCOPPER_CAPTURE_APP_EXE` to an absolute release executable path to exercise that executable's helper entry point.
 
 ## Scope
 
