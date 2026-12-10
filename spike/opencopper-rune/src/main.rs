@@ -224,6 +224,7 @@ struct State {
     native: Option<Native>,
     cache: Option<ImageCache>,
     settings_window: Option<WindowHandle>,
+    sketch_window: Option<WindowHandle>,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
@@ -300,6 +301,7 @@ fn init() -> State {
         native,
         cache: None,
         settings_window: None,
+        sketch_window: None,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
@@ -586,6 +588,19 @@ impl State {
         }
     }
 
+    /// Pop the sketch out into its own window; the panel closes here and
+    /// the shared State keeps the strokes in sync across both surfaces.
+    /// Closing/docking the window reopens the panel (see sketch_on_close).
+    fn open_sketch_window(&mut self) {
+        match &self.sketch_window {
+            Some(handle) => {
+                handle.open();
+                self.drawing_open = false;
+            }
+            None => self.status = "Sketch window unavailable.".into(),
+        }
+    }
+
     fn toggle_pin(&mut self) {
         let enabled = !self.store.data.settings.always_on_top;
         let result = self
@@ -676,7 +691,7 @@ impl State {
 /// In the settings window only Ctrl+Q applies (its own capture closes on
 /// Escape); everything else belongs to that window's spec handler.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.window_key() == Some("settings") {
+    if matches!(tx.window_key(), Some("settings") | Some("sketch")) {
         if ev.is_command('q') {
             tx.quit();
             return true;
@@ -1091,7 +1106,7 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
 // Sketch panel
 // ---------------------------------------------------------------------------
 
-fn sketch_panel(s: &State) -> El {
+fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
     let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
         let mut b = text_button(key, label, INK);
         if s.sketch.tool == tool {
@@ -1119,23 +1134,65 @@ fn sketch_panel(s: &State) -> El {
                 .on_press(move |s: &mut State| s.sketch.color = hex),
         );
     }
-    col()
+    let canvas_el = canvas(s.sketch.shape())
+        .key("sketch-canvas")
+        .w_full()
+        .radius(WINDOW_RADIUS)
+        .fill(Color::WHITE)
+        .border(1.0, c(LINE))
+        .clip_rounded(WINDOW_RADIUS)
+        .cursor(Cursor::Crosshair)
+        .on_drag(|s: &mut State, d, _tx| {
+            let p = (
+                (d.x / d.w.max(1.0)).clamp(0.0, 1.0),
+                (d.y / d.h.max(1.0)).clamp(0.0, 1.0),
+            );
+            match d.phase {
+                Phase::Down => s.sketch.down(p),
+                _ => s.sketch.moved(p),
+            }
+        });
+    let canvas_el = if in_window {
+        canvas_el.grow(1.0).min_h(200.0)
+    } else {
+        canvas_el.h(260.0)
+    };
+    let mut panel = col()
         .key("sketch-panel")
         .w_full()
         .gap(12.0)
         .px(14.0)
-        .pb(14.0)
-        .child(
+        .pb(14.0);
+    if in_window {
+        panel = panel.h_full();
+    }
+    if !in_window {
+        panel = panel.child(
             row()
                 .w_full()
+                .gap(4.0)
                 .center_y()
                 .child(text("A quick sketch").font(type_::BODY).color(c(INK)))
                 .child(el().grow(1.0))
                 .child(
+                    text_button("sketch-popout", "Pop out", MUTED)
+                        .on_press(|s: &mut State| s.open_sketch_window()),
+                )
+                .child(
+                    text_button(
+                        "sketch-fullscreen",
+                        if fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+                        MUTED,
+                    )
+                    .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
+                )
+                .child(
                     text_button("close-sketch", "×", MUTED)
                         .on_press(|s: &mut State| s.drawing_open = false),
                 ),
-        )
+        );
+    }
+    panel
         .child(
             row()
                 .key("sketch-tools")
@@ -1151,27 +1208,7 @@ fn sketch_panel(s: &State) -> El {
                 ),
         )
         .child(colors)
-        .child(
-            canvas(s.sketch.shape())
-                .key("sketch-canvas")
-                .w_full()
-                .h(260.0)
-                .radius(WINDOW_RADIUS)
-                .fill(Color::WHITE)
-                .border(1.0, c(LINE))
-                .clip_rounded(WINDOW_RADIUS)
-                .cursor(Cursor::Crosshair)
-                .on_drag(|s: &mut State, d, _tx| {
-                    let p = (
-                        (d.x / d.w.max(1.0)).clamp(0.0, 1.0),
-                        (d.y / d.h.max(1.0)).clamp(0.0, 1.0),
-                    );
-                    match d.phase {
-                        Phase::Down => s.sketch.down(p),
-                        _ => s.sketch.moved(p),
-                    }
-                }),
-        )
+        .child(canvas_el)
         .child(
             row()
                 .w_full()
@@ -1194,6 +1231,82 @@ fn sketch_panel(s: &State) -> El {
                         .on_press(|s: &mut State| s.attach_sketch())
                         .child(text("Attach sketch").font(type_::LABEL).color(c(CARD))),
                 ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Sketch window (detached shared window over the same State)
+// ---------------------------------------------------------------------------
+
+fn sketch_on_close(s: &mut State, _tx: &mut Tx) {
+    // Closing or docking the sketch window returns to the in-app panel.
+    s.drawing_open = true;
+}
+
+fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized = cx.is_maximized();
+    let fullscreen = cx.is_full_screen();
+    let outer = if fullscreen { 0.0 } else { window_radius(maximized) };
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    col()
+        .key("sketch-root")
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .border(0.5, c(WINDOW_BORDER))
+        .fill(c(BG))
+        .child(
+            row()
+                .key("sketch-window-header")
+                .window_drag()
+                .w_full()
+                .px(14.0)
+                .py(14.0)
+                .gap(6.0)
+                .center_y()
+                .child(text("Sketch").font(type_::BODY).color(c(INK)))
+                .child(el().grow(1.0))
+                .child(
+                    text_button(
+                        "sketch-window-fullscreen",
+                        if fullscreen { "Exit fullscreen" } else { "Fullscreen" },
+                        MUTED,
+                    )
+                    .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
+                )
+                .child(
+                    text_button("sketch-dock", "Dock", MUTED).on_press(|s: &mut State, tx: &mut Tx| {
+                        s.drawing_open = true;
+                        tx.close_window();
+                    }),
+                )
+                .child(
+                    row()
+                        .key("sketch-caption-pill")
+                        .radius(15.0)
+                        .clip_rounded(15.0)
+                        .fill(c(CARD))
+                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| tx.minimize()))
+                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                            tx.toggle_maximized()
+                        }))
+                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                            tx.close_window()
+                        })),
+                ),
+        )
+        .child(
+            el()
+                .key("sketch-window-body")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(sketch_panel(s, fullscreen, true)),
         )
 }
 
@@ -1703,7 +1816,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.0)
         .w_full()
         .child(if s.drawing_open {
-            sketch_panel(s)
+            sketch_panel(s, cx.is_full_screen(), false)
         } else {
             notes.scroll(ScrollSpec::default()).shrink().min_h(0.0)
         });
@@ -1913,8 +2026,21 @@ fn main() {
     .options(WindowOptions::default().transparent(true).visible(false).min_size((380.0, 420.0)))
     .keep_running()
     .on_key_capture(settings_key_capture);
+    let sketch_spec = SharedWindowSpec::new(
+        "sketch",
+        "OpenCopper Sketch",
+        (720.0, 560.0),
+        sketch_window_view,
+    )
+    .min_size((480.0, 360.0))
+    .titlebar(Titlebar::new(58.0).controls(false))
+    .options(WindowOptions::default().transparent(true).visible(false).min_size((480.0, 360.0)))
+    .keep_running()
+    .on_key_capture(settings_key_capture)
+    .on_close(sketch_on_close);
     let mut app = App::new(spec);
     let settings_handle = app.shared_window(sec_spec);
+    let sketch_handle = app.shared_window(sketch_spec);
     app.titlebar(Titlebar::new(58.0).controls(false))
         .window_options(
             WindowOptions::default()
@@ -1948,6 +2074,7 @@ fn main() {
         .init(move || {
             let mut s = init();
             s.settings_window = Some(settings_handle.clone());
+            s.sketch_window = Some(sketch_handle.clone());
             s
         })
         .run();
@@ -1983,6 +2110,7 @@ mod tests {
             native: None,
             cache: None,
             settings_window: None,
+            sketch_window: None,
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
