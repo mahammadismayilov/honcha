@@ -68,6 +68,9 @@ struct State {
     steps: Vec<(&'static str, StepState)>,
     install_finished: bool,
     status: String,
+    auto: bool,
+    auto_launch: bool,
+    auto_started: bool,
 }
 
 fn default_install_dir() -> PathBuf {
@@ -85,7 +88,10 @@ fn default_install_dir() -> PathBuf {
 }
 
 fn init_state() -> State {
-    let uninstall_mode = std::env::args().any(|a| a == "--uninstall");
+    let args: Vec<String> = std::env::args().collect();
+    let uninstall_mode = args.iter().any(|a| a == "--uninstall");
+    let auto = args.iter().any(|a| a == "--auto") && !uninstall_mode;
+    let auto_launch = args.iter().any(|a| a == "--launch");
     // Uninstall targets the directory this setup copy lives in (it is
     // copied into the install dir at install time), not the default path.
     let dir = if uninstall_mode {
@@ -94,22 +100,28 @@ fn init_state() -> State {
             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
             .unwrap_or_else(default_install_dir)
     } else {
-        default_install_dir()
+        // Upgrade in place when a previous install registered its location.
+        read_install_location().unwrap_or_else(default_install_dir)
     };
     let already_installed = dir.join("OpenCopper.exe").exists() || uninstall_key_exists();
     State {
         handle: None,
         page: if uninstall_mode {
             Page::UninstallConfirm
+        } else if auto {
+            Page::Installing
         } else {
             Page::Welcome
         },
         already_installed,
         install_dir: TextEdit::new(dir.to_string_lossy().into_owned()),
         desktop_shortcut: true,
-        steps: vec![],
+        steps: if auto { install_steps() } else { vec![] },
         install_finished: false,
         status: String::new(),
+        auto,
+        auto_launch,
+        auto_started: false,
     }
 }
 
@@ -154,7 +166,7 @@ impl State {
         }
     }
 
-    fn begin_install(&mut self, _tx: &mut Tx) {
+    fn begin_install(&mut self, tx: &mut Tx) {
         let dir = self.target_dir();
         let desktop = self.desktop_shortcut;
         self.page = Page::Installing;
@@ -170,7 +182,11 @@ impl State {
             match run_install_steps(&dir, desktop, &mut report) {
                 Ok(()) => {
                     self.install_finished = true;
-                    self.page = Page::Done;
+                    if self.auto_launch {
+                        self.launch_app(tx);
+                    } else {
+                        self.page = Page::Done;
+                    }
                 }
                 Err(e) => {
                     mark_active_failed(&mut self.steps);
@@ -193,10 +209,16 @@ impl State {
                 });
             };
             let result = run_install_steps(&dir, desktop, &mut report);
-            handle.update(move |s: &mut State, _tx: &mut Tx| {
+            handle.update(move |s: &mut State, tx: &mut Tx| {
                 s.install_finished = true;
                 match result {
-                    Ok(()) => s.page = Page::Done,
+                    Ok(()) => {
+                        if s.auto_launch {
+                            s.launch_app(tx);
+                        } else {
+                            s.page = Page::Done;
+                        }
+                    }
                     Err(e) => {
                         mark_active_failed(&mut s.steps);
                         s.status = e;
@@ -268,6 +290,25 @@ impl State {
 // Install / uninstall steps (shared by sync headless and async task paths)
 // ---------------------------------------------------------------------------
 
+fn write_with_retry(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    // The previous app instance may still be exiting (common in --auto
+    // upgrades): retry briefly while the exe lock clears.
+    let mut last_err = None;
+    for _ in 0..20 {
+        match std::fs::write(path, bytes) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+    }
+    match last_err {
+        Some(e) => Err(e.into()),
+        None => Err(anyhow::anyhow!("write failed")),
+    }
+}
+
 fn run_install_steps(
     dir: &Path,
     desktop_shortcut: bool,
@@ -275,7 +316,7 @@ fn run_install_steps(
 ) -> Result<(), String> {
     report(0, StepState::Active);
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {dir:?}: {e}"))?;
-    std::fs::write(dir.join("OpenCopper.exe"), PAYLOAD_EXE)
+    write_with_retry(&dir.join("OpenCopper.exe"), PAYLOAD_EXE)
         .map_err(|e| format!("Could not write OpenCopper.exe: {e}"))?;
     report(0, StepState::Done);
 
@@ -472,6 +513,55 @@ fn uninstall_key_exists() -> bool {
             true
         } else {
             false
+        }
+    }
+}
+
+fn read_install_location() -> Option<PathBuf> {
+    use windows::Win32::Foundation::ERROR_SUCCESS;
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows::core::PCWSTR;
+    unsafe {
+        let sub = wide(UNINSTALL_SUBKEY);
+        let mut key = HKEY::default();
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        );
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let name = wide("InstallLocation");
+        let mut buf = vec![0u8; 2048];
+        let mut size = buf.len() as u32;
+        let rc = RegQueryValueExW(
+            key,
+            PCWSTR(name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        let units: Vec<u16> = buf[..size as usize]
+            .chunks(2)
+            .filter_map(|c| <[u8; 2]>::try_from(c).ok())
+            .map(u16::from_le_bytes)
+            .take_while(|u| *u != 0)
+            .collect();
+        let text = String::from_utf16_lossy(&units);
+        if text.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(text))
         }
     }
 }
@@ -999,12 +1089,21 @@ fn main() {
     };
     let app = App::new(spec);
     let handle = app.handle();
+    let ready_handle = handle.clone();
     app.titlebar(rune::Titlebar::new(58.0).controls(false))
         .window_options(
             WindowOptions::default()
                 .transparent(true)
                 .min_size((460.0, 380.0)),
         )
+        .on_ready(move |_| {
+            ready_handle.update(|s: &mut State, tx: &mut Tx| {
+                if s.auto && !s.auto_started {
+                    s.auto_started = true;
+                    s.begin_install(tx);
+                }
+            });
+        })
         .init(move || {
             let mut s = init_state();
             s.handle = Some(handle.clone());

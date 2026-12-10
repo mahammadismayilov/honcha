@@ -27,11 +27,11 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El, FileDialogOptions,
-    GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods, Phase, PointerButton,
-    PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec, TextEdit, Titlebar,
-    Transition, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text,
-    text_input,
+    App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El,
+    FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods,
+    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec,
+    TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col,
+    el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::{HashMap, HashSet};
@@ -277,10 +277,22 @@ enum SettingsTab {
     Shortcuts,
 }
 
+/// GitHub release update availability (checked on startup + on demand).
+#[derive(Clone, PartialEq)]
+enum UpdateState {
+    Idle,
+    Checking,
+    Available { version: String, url: String },
+    Downloading,
+    Failed(String),
+}
+
 struct State {
     store: Store,
     native: Option<Native>,
     cache: Option<ImageCache>,
+    app_handle: Option<AppHandle<State>>,
+    update: UpdateState,
     settings_window: Option<WindowHandle>,
     sketch_window: Option<WindowHandle>,
     sketch_window_open: bool,
@@ -304,6 +316,71 @@ struct State {
     sketch: Sketch,
     settings_tab: SettingsTab,
     settings_notice: String,
+}
+
+fn parse_version(s: &str) -> (u32, u32, u32) {
+    let clean = s.trim().trim_start_matches('v');
+    let mut parts = clean
+        .split(['.', '-'])
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    parse_version(candidate) > parse_version(current)
+}
+
+const RELEASES_LATEST_URL: &str =
+    "https://api.github.com/repos/mahammadismayilov/opencopper/releases/latest";
+
+/// Returns Some((version, setup_asset_url)) when a newer release exists.
+fn check_latest_release() -> Result<Option<(String, String)>, String> {
+    let mut resp = ureq::get(RELEASES_LATEST_URL)
+        .header("User-Agent", "OpenCopper-Updater")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+    let tag = v["tag_name"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start_matches('v')
+        .to_string();
+    if tag.is_empty() || !is_newer_version(&tag, env!("CARGO_PKG_VERSION")) {
+        return Ok(None);
+    }
+    let url = v["assets"]
+        .as_array()
+        .and_then(|assets| {
+            assets.iter().find(|a| {
+                a["name"]
+                    .as_str()
+                    .map(|n| n.starts_with("OpenCopper-Setup-") && n.ends_with(".exe"))
+                    .unwrap_or(false)
+            })
+        })
+        .and_then(|a| a["browser_download_url"].as_str())
+        .ok_or_else(|| "no installer asset in the latest release".to_string())?;
+    Ok(Some((tag, url.to_string())))
+}
+
+fn download_setup(url: &str, version: &str) -> Result<PathBuf, String> {
+    let mut resp = ureq::get(url)
+        .header("User-Agent", "OpenCopper-Updater")
+        .call()
+        .map_err(|e| e.to_string())?;
+    let bytes = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+    let dest = std::env::temp_dir().join(format!("OpenCopper-Setup-{version}.exe"));
+    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    Ok(dest)
 }
 
 fn headless() -> bool {
@@ -353,6 +430,8 @@ fn init() -> State {
         store,
         native,
         cache: None,
+        app_handle: None,
+        update: UpdateState::Idle,
         settings_window: None,
         sketch_window: None,
         sketch_window_open: false,
@@ -584,8 +663,8 @@ impl State {
             title: "Attach context to your prompt".into(),
             ..Default::default()
         };
-        tx.open_files(options, |s: &mut State, result, _tx| {
-            if let Ok(Some(paths)) = result {
+        tx.open_files(options, |s: &mut State, result, _tx| match result {
+            Ok(Some(paths)) => {
                 for path in paths {
                     match s.store.attach(&path) {
                         Ok(a) => s.pending.push(a),
@@ -593,6 +672,8 @@ impl State {
                     }
                 }
             }
+            Ok(None) => {}
+            Err(e) => s.status = format!("File dialog unavailable: {e}"),
         });
     }
 
@@ -662,6 +743,52 @@ impl State {
             }
             None => self.status = "Sketch window unavailable.".into(),
         }
+    }
+
+    fn begin_update_check(&mut self) {
+        if matches!(
+            self.update,
+            UpdateState::Checking | UpdateState::Downloading
+        ) {
+            return;
+        }
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.update = UpdateState::Checking;
+        let _ = rune::task::spawn("opencopper-update-check", move || {
+            let result = check_latest_release();
+            handle.update(move |s: &mut State, _tx: &mut Tx| {
+                s.update = match result {
+                    Ok(Some((version, url))) => UpdateState::Available { version, url },
+                    Ok(None) => UpdateState::Idle,
+                    Err(e) => UpdateState::Failed(e),
+                };
+            });
+        });
+    }
+
+    fn begin_update_download(&mut self) {
+        let UpdateState::Available { version, url } = &self.update else {
+            return;
+        };
+        let (version, url) = (version.clone(), url.clone());
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        self.update = UpdateState::Downloading;
+        let _ = rune::task::spawn("opencopper-update-download", move || {
+            let result = download_setup(&url, &version);
+            handle.update(move |s: &mut State, tx: &mut Tx| match result {
+                Ok(path) => {
+                    let _ = std::process::Command::new(&path)
+                        .args(["--auto", "--launch"])
+                        .spawn();
+                    tx.quit();
+                }
+                Err(e) => s.update = UpdateState::Failed(e),
+            });
+        });
     }
 
     fn toggle_pin(&mut self) {
@@ -1683,25 +1810,30 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                     filters: vec![("OpenCopper backup".into(), vec!["json".into()])],
                                     ..Default::default()
                                 };
-                                tx.open_files(options, |s: &mut State, result, _tx| {
-                                    if let Ok(Some(paths)) = result
-                                        && let Some(path) = paths.first()
-                                    {
-                                        let path = path.clone();
-                                        if confirm_dialog(
-                                            "Restore OpenCopper backup?",
-                                            "Replace your current notes? Your previous notes file will remain as notes.json.bak. Export a full backup first to preserve attachments separately.",
-                                            "Restore",
-                                        ) {
-                                            let r = s.store.import(&path);
-                                            if r.is_ok()
-                                                && let Some(native) = &s.native
-                                            {
-                                                native.gestures(&s.store.data.settings);
+                                tx.open_files(options, |s: &mut State, result, _tx| match result {
+                                    Ok(Some(paths)) => {
+                                        if let Some(path) = paths.first() {
+                                            let path = path.clone();
+                                            if confirm_dialog(
+                                                "Restore OpenCopper backup?",
+                                                "Replace your current notes? Your previous notes file will remain as notes.json.bak. Export a full backup first to preserve attachments separately.",
+                                                "Restore",
+                                            ) {
+                                                let r = s.store.import(&path);
+                                                if r.is_ok()
+                                                    && let Some(native) = &s.native
+                                                {
+                                                    native.gestures(&s.store.data.settings);
+                                                }
+                                                s.report(r, "Backup restored.");
+                                                s.settings_notice = s.status.clone();
                                             }
-                                            s.report(r, "Backup restored.");
-                                            s.settings_notice = s.status.clone();
                                         }
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        s.status = format!("File dialog unavailable: {e}");
+                                        s.settings_notice = s.status.clone();
                                     }
                                 });
                             })
@@ -1727,6 +1859,94 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .child(text("Open data folder").font(type_::LABEL).color(c(INK))),
                     ),
             ],
+        ))
+        .child(settings_group(
+            "Updates",
+            vec![{
+                let (desc, button) = match &s.update {
+                    UpdateState::Available { version, .. } => (
+                        format!("Version {version} is available."),
+                        el()
+                            .key("settings-update-install")
+                            .role("button")
+                            .label("Download and install")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(ACCENT))
+                            .hover_fill(c("#0066d6"))
+                            .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_download())
+                            .child(
+                                text("Download and install")
+                                    .font(type_::LABEL)
+                                    .color(Color::WHITE),
+                            ),
+                    ),
+                    UpdateState::Downloading => (
+                        "Downloading the latest release…".to_string(),
+                        el()
+                            .key("settings-update-busy")
+                            .px(8.0)
+                            .py(4.0)
+                            .child(text("Updating…").font(type_::LABEL).color(c(MUTED))),
+                    ),
+                    UpdateState::Checking => (
+                        "Checking GitHub…".to_string(),
+                        el()
+                            .key("settings-update-busy")
+                            .px(8.0)
+                            .py(4.0)
+                            .child(text("Checking…").font(type_::LABEL).color(c(MUTED))),
+                    ),
+                    UpdateState::Failed(e) => (
+                        e.clone(),
+                        el()
+                            .key("settings-update-check")
+                            .role("button")
+                            .label("Check for updates")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
+                            .child(text("Try again").font(type_::LABEL).color(c(INK))),
+                    ),
+                    UpdateState::Idle => (
+                        format!("Current version {}", env!("CARGO_PKG_VERSION")),
+                        el()
+                            .key("settings-update-check")
+                            .role("button")
+                            .label("Check for updates")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
+                            .child(
+                                text("Check for updates")
+                                    .font(type_::LABEL)
+                                    .color(c(INK)),
+                            ),
+                    ),
+                };
+                row()
+                    .key("update-row")
+                    .w_full()
+                    .py(12.0)
+                    .gap(16.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(text("Software updates").font(type_::BODY).color(c(INK)))
+                            .child(text(desc).font(small()).color(c(MUTED))),
+                    )
+                    .child(button)
+            }],
         ))
         .child(text("Changes are saved automatically. No account or telemetry.").font(small()).color(c(MUTED)));
 
@@ -1916,7 +2136,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Header: search pill + settings gear + caption pill. The row is the
     // titlebar band: `.window_drag()` moves the window (and double-click
     // maximizes) while interactive children keep their presses.
-    let header = row()
+    let mut header = row()
         .key("header")
         .window_drag()
         .w_full()
@@ -1950,29 +2170,63 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .center()
                 .child(text("⚙").font(type_::BODY).color(c(MUTED)))
                 .on_press(|s: &mut State| s.open_settings()),
-        )
-        .child(
-            row()
-                .key("caption-pill")
-                .radius(15.0)
-                .clip_rounded(15.0)
-                .fill(c(CARD))
-                .child(caption_button(
-                    ChromeIcon::Minimize,
-                    "Minimize",
-                    WindowAction::Minimize,
-                ))
-                .child(caption_button(
-                    maximized_icon,
-                    "Maximize",
-                    WindowAction::ToggleMaximize,
-                ))
-                .child(caption_button(
-                    ChromeIcon::Close,
-                    "Close",
-                    WindowAction::Close,
-                )),
         );
+    match &s.update {
+        UpdateState::Available { version, .. } => {
+            let version = version.clone();
+            header = header.child(
+                el().key("update-available")
+                    .role("button")
+                    .label("Install update")
+                    .h(30.0)
+                    .radius(15.0)
+                    .fill(c(ACCENT))
+                    .hover_fill(c("#0066d6"))
+                    .px(10.0)
+                    .center()
+                    .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_download())
+                    .child(
+                        text(format!("Update {version}"))
+                            .font(type_::LABEL)
+                            .color(Color::WHITE),
+                    ),
+            );
+        }
+        UpdateState::Downloading => {
+            header = header.child(
+                el().key("update-downloading")
+                    .h(30.0)
+                    .radius(15.0)
+                    .fill(c(CARD))
+                    .px(10.0)
+                    .center()
+                    .child(text("Updating…").font(type_::LABEL).color(c(MUTED))),
+            );
+        }
+        _ => {}
+    }
+    header = header.child(
+        row()
+            .key("caption-pill")
+            .radius(15.0)
+            .clip_rounded(15.0)
+            .fill(c(CARD))
+            .child(caption_button(
+                ChromeIcon::Minimize,
+                "Minimize",
+                WindowAction::Minimize,
+            ))
+            .child(caption_button(
+                maximized_icon,
+                "Maximize",
+                WindowAction::ToggleMaximize,
+            ))
+            .child(caption_button(
+                ChromeIcon::Close,
+                "Close",
+                WindowAction::Close,
+            )),
+    );
 
     let section_row = el()
         .key("section-row-wrap")
@@ -2293,6 +2547,8 @@ fn main() {
     let mut app = App::new(spec);
     let settings_handle = app.shared_window(sec_spec);
     let sketch_handle = app.shared_window(sketch_spec);
+    let app_handle = app.handle();
+    let ready_handle = app_handle.clone();
     app.titlebar(Titlebar::new(58.0).controls(false))
         .window_options(
             WindowOptions::default()
@@ -2323,10 +2579,16 @@ fn main() {
                 eprintln!("opencopper: no Win32 handle available (headless or non-Windows)");
             }
         })
+        .on_ready(move |_| {
+            ready_handle.update(|s: &mut State, _tx: &mut Tx| {
+                s.begin_update_check();
+            });
+        })
         .init(move || {
             let mut s = init();
             s.settings_window = Some(settings_handle.clone());
             s.sketch_window = Some(sketch_handle.clone());
+            s.app_handle = Some(app_handle.clone());
             s
         })
         .run();
@@ -2365,6 +2627,8 @@ mod tests {
             store,
             native: None,
             cache: None,
+            app_handle: None,
+            update: UpdateState::Idle,
             settings_window: None,
             sketch_window: None,
             sketch_window_open: false,
@@ -2519,6 +2783,16 @@ mod tests {
         s.move_selected(new_section);
         assert_eq!(s.store.data.notes[0].section_id, new_section);
         assert_eq!(s.status, "Notes moved.");
+    }
+
+    #[test]
+    fn version_compare_detects_newer() {
+        assert!(is_newer_version("0.3.0", "0.2.3"));
+        assert!(is_newer_version("0.2.4", "0.2.3"));
+        assert!(is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("0.2.3", "0.2.3"));
+        assert!(!is_newer_version("0.2.2", "0.2.3"));
+        assert!(is_newer_version("v0.3.0", "0.2.3"));
     }
 
     #[test]
