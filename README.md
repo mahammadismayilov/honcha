@@ -6,7 +6,7 @@ Independent software inspired by [Copper](https://shadcn.com/copper), not affili
 
 ## Run on Windows
 
-Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`, or run `OpenCopper-Setup-0.3.1.exe` for the guided installer (per-user install with shortcuts and uninstall support). Version 0.3.1 is an optimized, self-contained native release build. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 12-capable graphics driver.
+Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`, or run `OpenCopper-Setup-0.3.2.exe` for the guided installer (per-user install with shortcuts and uninstall support). Version 0.3.2 is an optimized, self-contained native release build. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 12-capable graphics driver.
 
 Quit the previous version with **Ctrl+Q** before starting this update.
 

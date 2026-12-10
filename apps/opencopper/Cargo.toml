@@ -1,6 +1,6 @@
 [package]
 name = "opencopper-app"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 license = "MIT"
 description = "OpenCopper desktop app (Rune UI)"

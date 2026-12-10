@@ -377,9 +377,12 @@ fn download_setup(url: &str, version: &str) -> Result<PathBuf, String> {
         .header("User-Agent", "OpenCopper-Updater")
         .call()
         .map_err(|e| e.to_string())?;
-    let bytes = resp.body_mut().read_to_vec().map_err(|e| e.to_string())?;
+    // read_to_vec() caps at a few MB by default; stream to disk instead so the
+    // ~80MB setup asset is not limited (or held in memory).
     let dest = std::env::temp_dir().join(format!("OpenCopper-Setup-{version}.exe"));
-    std::fs::write(&dest, &bytes).map_err(|e| e.to_string())?;
+    let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+    let mut reader = resp.body_mut().as_reader();
+    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
     Ok(dest)
 }
 
@@ -781,10 +784,13 @@ impl State {
             let result = download_setup(&url, &version);
             handle.update(move |s: &mut State, tx: &mut Tx| match result {
                 Ok(path) => {
-                    let _ = std::process::Command::new(&path)
+                    match std::process::Command::new(&path)
                         .args(["--auto", "--launch"])
-                        .spawn();
-                    tx.quit();
+                        .spawn()
+                    {
+                        Ok(_) => tx.quit(),
+                        Err(e) => s.update = UpdateState::Failed(e.to_string()),
+                    }
                 }
                 Err(e) => s.update = UpdateState::Failed(e),
             });
@@ -2793,6 +2799,16 @@ mod tests {
         assert!(!is_newer_version("0.2.3", "0.2.3"));
         assert!(!is_newer_version("0.2.2", "0.2.3"));
         assert!(is_newer_version("v0.3.0", "0.2.3"));
+    }
+
+    #[test]
+    #[ignore = "downloads the real ~80MB setup asset from GitHub; run with --ignored"]
+    fn live_download_streams_past_body_limit() {
+        let url = "https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.1/OpenCopper-Setup-0.3.1.exe";
+        let path = download_setup(url, "live-test").expect("download should stream to disk");
+        let size = std::fs::metadata(&path).unwrap().len();
+        let _ = std::fs::remove_file(&path);
+        assert!(size > 50 * 1024 * 1024, "expected a >50MB asset, got {size} bytes");
     }
 
     #[test]
