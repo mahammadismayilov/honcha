@@ -1910,7 +1910,7 @@ fn main() {
     )
     .min_size((380.0, 420.0))
     .titlebar(Titlebar::new(66.0).controls(false))
-    .options(WindowOptions::default().transparent(true).min_size((380.0, 420.0)))
+    .options(WindowOptions::default().transparent(true).visible(false).min_size((380.0, 420.0)))
     .keep_running()
     .on_key_capture(settings_key_capture);
     let mut app = App::new(spec);
