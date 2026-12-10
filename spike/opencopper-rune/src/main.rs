@@ -27,10 +27,10 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, GesturePhase, ImageCache, Key,
-    KeyEvent, LineCap, MessageDialog, Mods, Phase, PointerButton, PointerPress, PopupItem, PopupMenu,
-    ScrollSpec, Shape, SharedWindowSpec, TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow,
-    canvas, col, el, row, text, text_input,
+    App, AppSpec, CloseResponse, Color, Curve, Cursor, Cx, Easing, El, FileDialogOptions, GesturePhase,
+    ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods, Phase, PointerButton, PointerPress, PopupItem,
+    PopupMenu, ScrollSpec, Shape, SharedWindowSpec, TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle,
+    WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::{HashMap, HashSet};
@@ -287,6 +287,10 @@ struct State {
     pending: Vec<Attachment>,
     show_done: bool,
     all: bool,
+    /// Windows client-area animations setting (GPUI Motion gate).
+    animations: bool,
+    /// Notes that have mounted once (entrance fade only on first mount).
+    entered: HashSet<Uuid>,
     sketch: Sketch,
     settings_tab: SettingsTab,
     settings_notice: String,
@@ -366,6 +370,8 @@ fn init() -> State {
         pending: vec![],
         show_done: false,
         all: true,
+        animations: Native::animations_enabled(),
+        entered: HashSet::new(),
         sketch,
         settings_tab: SettingsTab::General,
         settings_notice: String::new(),
@@ -1061,7 +1067,7 @@ fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
 // Notes
 // ---------------------------------------------------------------------------
 
-fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
+fn note_card(note: &Note, selected: bool, collapsed: bool, animations: bool, entered: bool) -> El {
     let id = note.id;
     let done = note.done;
     let check = el()
@@ -1128,7 +1134,7 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
                 ),
         );
     }
-    el()
+    let mut card = el()
         .key(format!("note/{id}"))
         .role("button")
         .label("Select note")
@@ -1157,14 +1163,30 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
             }
             tx.focus("root", false);
             open_note_menu(s, id, press, tx);
-        })
+        });
+    if animations {
+        // Selection border fade + collapse layout springs (GPUI Motion).
+        card = card.frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
+        if !entered {
+            card = card
+                .transition(Transition::offset(0.0, 4.0).combined(Transition::opacity()))
+                .transition_motion(
+                    Curve::tween(0.18, Easing::EASE_OUT),
+                    Curve::tween(0.18, Easing::EASE_OUT),
+                )
+                .on_mount(move |s: &mut State, _tx: &mut Tx| {
+                    s.entered.insert(id);
+                });
+        }
+    }
+    card
 }
 
 // ---------------------------------------------------------------------------
 // Sketch panel
 // ---------------------------------------------------------------------------
 
-fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
+fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) -> El {
     let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
         let mut b = text_button(key, label, INK);
         if s.sketch.tool == tool {
@@ -1293,7 +1315,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                 ),
         );
     }
-    panel
+    let mut panel = panel
         .child(
             row()
                 .key("sketch-tools")
@@ -1338,7 +1360,16 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                         .on_press(|s: &mut State| s.attach_sketch())
                         .child(text("Attach sketch").font(type_::LABEL).color(c(CARD))),
                 ),
-        )
+        );
+    if animations {
+        panel = panel
+            .transition(Transition::offset(0.0, 6.0).combined(Transition::opacity()))
+            .transition_motion(
+                Curve::tween(0.18, Easing::EASE_OUT),
+                Curve::tween(0.18, Easing::EASE_OUT),
+            );
+    }
+    panel
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,7 +1453,7 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(sketch_panel(s, fullscreen, true)),
+                .child(sketch_panel(s, fullscreen, true, s.animations)),
         )
 }
 
@@ -1922,6 +1953,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     note,
                     s.selected.contains(&note.id),
                     s.collapsed.contains(&note.id),
+                    s.animations,
+                    s.entered.contains(&note.id),
                 ));
             }
         }
@@ -1932,15 +1965,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .min_h(0.0)
         .w_full()
         .child(if s.drawing_open {
-            sketch_panel(s, cx.is_full_screen(), false)
+            sketch_panel(s, cx.is_full_screen(), false, s.animations)
         } else {
             notes.scroll(ScrollSpec::default()).shrink().min_h(0.0)
         });
 
     // Composer: port of the GPUI card — circle marker + field, clear-draft
     // and pending attachments when dirty, File/Sketch/Save toolbar when open.
-    // (GPUI animates the toolbar reveal over 180ms; Rune layout springs land
-    // with the Phase 3 motion pass.)
+    // The toolbar wrapper is always mounted and animates height/opacity
+    // (180ms ease-out, GPUI Motion parity) when animations are enabled.
     let composer_open = s.composer_is_open();
     let placeholder = s.draft_placeholder();
     let composer_field = auto_grow(
@@ -1995,8 +2028,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .color(c(ACCENT)),
         );
     }
-    if composer_open {
-        composer_col = composer_col.child(
+    // Always-mounted wrapper: height/opacity animate between states
+    // (GPUI Motion: 180ms ease-out, continuous retarget, clipped).
+    let mut toolbar_wrap = el()
+        .key("composer-toolbar-wrap")
+        .w_full()
+        .h(if composer_open { 28.0 } else { 0.0 })
+        .clip_soft(0.0)
+        .child(
             row()
                 .key("composer-toolbar")
                 .w_full()
@@ -2027,7 +2066,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(text("Save ↵").font(type_::LABEL).color(Color::WHITE)),
                 ),
         );
+    if s.animations {
+        toolbar_wrap = toolbar_wrap
+            .opacity(if composer_open { 1.0 } else { 0.0 })
+            .frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
     }
+    composer_col = composer_col.child(toolbar_wrap);
     let composer = el()
         .key("composer-wrap")
         .w_full()
@@ -2242,6 +2286,8 @@ mod tests {
             pending: vec![],
             show_done: false,
             all: true,
+            animations: true,
+            entered: HashSet::new(),
             sketch: Sketch::default(),
             settings_tab: SettingsTab::General,
             settings_notice: String::new(),

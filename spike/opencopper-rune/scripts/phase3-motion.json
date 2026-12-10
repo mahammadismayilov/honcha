@@ -1,0 +1,4 @@
+{"events": [
+  {"t": 0.10, "type": "tap", "key": "composer"},
+  {"t": 0.70, "type": "tap", "key": "sketch"}
+]}
