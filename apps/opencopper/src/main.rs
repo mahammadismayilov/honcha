@@ -18,6 +18,7 @@
 //! via `directories::ProjectDirs` (same location the GPUI app used).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use opencopper::{
     model::{Attachment, Note, Store},
