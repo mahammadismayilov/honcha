@@ -2157,6 +2157,8 @@ dependencies = [
  "opencopper",
  "rune",
  "rune-kit",
+ "serde",
+ "serde_json",
  "uuid",
  "windows 0.62.2",
 ]

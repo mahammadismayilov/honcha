@@ -28,8 +28,9 @@ use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
     App, AppSpec, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, ImageCache, Key, KeyEvent, LineCap,
-    MessageDialog, Mods, Phase, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec,
-    TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
+    MessageDialog, Mods, Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape,
+    SharedWindowSpec, TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row,
+    text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::{HashMap, HashSet};
@@ -74,25 +75,35 @@ fn window_action(action: WindowAction) {
 // Rune Shape strokes instead of GPUI PathBuilder, model/rasterizer same).
 // ---------------------------------------------------------------------------
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Stroke {
     points: Vec<(f32, f32)>,
     color: u32,
     tool: Tool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Tool {
     Pen,
     Box,
     Ellipse,
 }
 
-#[derive(Clone)]
+/// Vector sketch draft. Strokes live in normalized world coordinates
+/// (0..1 = the 960x640 export frame; panning may take them outside);
+/// PNG is rasterized only on Attach/Copy. Persisted as JSON in the
+/// data dir so the draft survives restarts.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 struct Sketch {
     strokes: Vec<Stroke>,
     tool: Tool,
     color: u32,
+    /// View pan in world units (view-only; export ignores it).
+    #[serde(default)]
+    pan: (f32, f32),
+    #[serde(skip)]
+    pan_start: (f32, f32),
+    #[serde(skip)]
     active: bool,
 }
 
@@ -102,6 +113,8 @@ impl Default for Sketch {
             strokes: vec![],
             tool: Tool::Pen,
             color: 0x30363b,
+            pan: (0.0, 0.0),
+            pan_start: (0.0, 0.0),
             active: false,
         }
     }
@@ -177,13 +190,27 @@ impl Sketch {
             if points.len() < 2 {
                 continue;
             }
-            let scaled: Vec<[f32; 2]> = points.iter().map(|(x, y)| [x * 960.0, y * 640.0]).collect();
+            let scaled: Vec<[f32; 2]> = points
+                .iter()
+                .map(|(x, y)| [(x - self.pan.0) * 960.0, (y - self.pan.1) * 640.0])
+                .collect();
             let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
             // ~2.5pt at canvas size, expressed in 960x640 view_box units.
             shape = shape.stroke(scaled, 7.0, color);
         }
         shape.view_box(960.0, 640.0)
     }
+}
+
+fn sketch_path(dir: &std::path::Path) -> PathBuf {
+    dir.join("sketch-draft.json")
+}
+
+fn load_sketch(dir: &std::path::Path) -> Sketch {
+    std::fs::read_to_string(sketch_path(dir))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn path_points(s: &Stroke) -> Vec<(f32, f32)> {
@@ -296,6 +323,7 @@ fn init() -> State {
         native.pin(store.data.settings.always_on_top);
         Some(native)
     };
+    let sketch = load_sketch(&store.directory);
     State {
         store,
         native,
@@ -315,7 +343,7 @@ fn init() -> State {
         pending: vec![],
         show_done: false,
         all: true,
-        sketch: Sketch::default(),
+        sketch,
         settings_tab: SettingsTab::General,
         settings_notice: String::new(),
     }
@@ -538,6 +566,12 @@ impl State {
                 }
             }
         });
+    }
+
+    fn persist_sketch(&self) {
+        if let Ok(text) = serde_json::to_string_pretty(&self.sketch) {
+            let _ = std::fs::write(sketch_path(&self.store.directory), text);
+        }
     }
 
     fn attach_sketch(&mut self) {
@@ -1142,30 +1176,47 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
         .border(1.0, c(LINE))
         .clip_rounded(WINDOW_RADIUS)
         .cursor(Cursor::Crosshair)
-        .on_drag(|s: &mut State, d, _tx| {
-            let p = (
-                (d.x / d.w.max(1.0)).clamp(0.0, 1.0),
-                (d.y / d.h.max(1.0)).clamp(0.0, 1.0),
-            );
-            match d.phase {
-                Phase::Down => s.sketch.down(p),
-                _ => s.sketch.moved(p),
+        .pointer_buttons([PointerButton::Secondary])
+        .on_drag(|s: &mut State, d, tx| match tx.button() {
+            PointerButton::Secondary => match d.phase {
+                Phase::Down => s.sketch.pan_start = s.sketch.pan,
+                Phase::Move => {
+                    s.sketch.pan = (
+                        s.sketch.pan_start.0 - d.dx / d.w.max(1.0),
+                        s.sketch.pan_start.1 - d.dy / d.h.max(1.0),
+                    );
+                }
+                Phase::Up => {
+                    if d.cancelled() {
+                        s.sketch.pan = s.sketch.pan_start;
+                    } else {
+                        s.persist_sketch();
+                    }
+                }
+            },
+            _ => {
+                let p = (
+                    (s.sketch.pan.0 + d.x / d.w.max(1.0)).clamp(-2.0, 3.0),
+                    (s.sketch.pan.1 + d.y / d.h.max(1.0)).clamp(-2.0, 3.0),
+                );
+                match d.phase {
+                    Phase::Down => s.sketch.down(p),
+                    Phase::Up => {
+                        s.sketch.moved(p);
+                        s.persist_sketch();
+                    }
+                    _ => s.sketch.moved(p),
+                }
             }
         });
-    let canvas_el = if in_window {
-        canvas_el.grow(1.0).min_h(200.0)
-    } else {
-        canvas_el.h(260.0)
-    };
+    let canvas_el = canvas_el.grow(1.0).min_h(if in_window { 200.0 } else { 180.0 });
     let mut panel = col()
         .key("sketch-panel")
         .w_full()
         .gap(12.0)
         .px(14.0)
         .pb(14.0);
-    if in_window {
-        panel = panel.h_full();
-    }
+    panel = panel.h_full();
     if !in_window {
         panel = panel.child(
             row()
@@ -1201,10 +1252,15 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                 .child(tool_button("tool-box", "Box", Tool::Box))
                 .child(tool_button("tool-ellipse", "Circle", Tool::Ellipse))
                 .child(
-                    text_button("tool-undo", "Undo", MUTED)
-                        .on_press(|s: &mut State| {
-                            s.sketch.strokes.pop();
-                        }),
+                    text_button("tool-undo", "Undo", MUTED).on_press(|s: &mut State| {
+                        s.sketch.strokes.pop();
+                        s.persist_sketch();
+                    }),
+                )
+                .child(
+                    text_button("tool-reset-view", "Reset view", MUTED).on_press(|s: &mut State| {
+                        s.sketch.pan = (0.0, 0.0);
+                    }),
                 ),
         )
         .child(colors)
@@ -2254,6 +2310,23 @@ mod tests {
         s.move_selected(new_section);
         assert_eq!(s.store.data.notes[0].section_id, new_section);
         assert_eq!(s.status, "Notes moved.");
+    }
+
+    #[test]
+    fn sketch_draft_persists_as_vector_json() {
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut sketch = Sketch::default();
+        sketch.down((0.1, 0.2));
+        sketch.moved((0.9, 0.8));
+        sketch.pan = (0.25, -0.1);
+        std::fs::write(sketch_path(&dir), serde_json::to_string(&sketch).unwrap()).unwrap();
+        let loaded = load_sketch(&dir);
+        assert_eq!(loaded.strokes.len(), 1);
+        assert_eq!(loaded.strokes[0].points.len(), 2);
+        assert_eq!(loaded.strokes[0].points[0], (0.1, 0.2));
+        assert_eq!(loaded.pan, (0.25, -0.1));
+        assert!(!loaded.active);
     }
 
     #[test]
