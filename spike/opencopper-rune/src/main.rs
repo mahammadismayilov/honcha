@@ -46,6 +46,18 @@ fn c(s: &str) -> Color {
     rune::color::hex(s).expect("static hex colour")
 }
 
+/// Win11 default window corner radius; the window goes square when maximized.
+const WINDOW_RADIUS: f32 = 8.0;
+fn window_radius(maximized: bool) -> f32 {
+    if maximized { 0.0 } else { WINDOW_RADIUS }
+}
+/// Concentric inner radius: a surface corner inset by `inset` from the
+/// matching window corner shares its arc center, so r_inner = r_outer −
+/// inset (floored at 0; past the outer arc's reach the corner is free).
+fn conc(outer: f32, inset: f32) -> f32 {
+    (outer - inset).max(0.0)
+}
+
 /// HWND of the Rune window, captured in `App::on_window`. The caption
 /// buttons drive the real Win32 window through `Native::window_action`,
 /// exactly as the GPUI app's `window_action` helper does.
@@ -536,7 +548,7 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
         .role("button")
         .label("Select note")
         .w_full()
-        .radius(18.0)
+        .radius(WINDOW_RADIUS)
         .border(2.0, if selected { c(ACCENT) } else { Color::TRANSPARENT })
         .fill(c(CARD))
         .px(12.0)
@@ -557,6 +569,7 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let maximized = cx.is_maximized();
+    let outer = window_radius(maximized);
     let maximized_icon = if maximized {
         ChromeIcon::Restore
     } else {
@@ -773,7 +786,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("composer-card")
                 .w_full()
                 .min_h(60.0)
-                .radius(18.0)
+                // Top corners float mid-window (match the outer radius);
+                // bottom corners sit 12pt inside the window's bottom
+                // corners, so concentric: outer − 12 (floored at 0).
+                .corners([WINDOW_RADIUS, WINDOW_RADIUS, conc(outer, 12.0), conc(outer, 12.0)])
+                .clip_corners([WINDOW_RADIUS, WINDOW_RADIUS, conc(outer, 12.0), conc(outer, 12.0)])
                 .fill(c(CARD))
                 .px(10.0)
                 .py(10.0)
@@ -786,8 +803,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .w_full()
         .h_full()
         // Win11 default window corner (8 DIP); square when maximized.
-        .radius(if maximized { 0.0 } else { 8.0 })
-        .clip_rounded(if maximized { 0.0 } else { 8.0 })
+        .radius(outer)
+        .clip_rounded(outer)
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
         .child(header)
