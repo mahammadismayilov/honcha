@@ -556,7 +556,8 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
 }
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
-    let maximized_icon = if cx.is_maximized() {
+    let maximized = cx.is_maximized();
+    let maximized_icon = if maximized {
         ChromeIcon::Restore
     } else {
         ChromeIcon::Maximize
@@ -784,8 +785,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .focusable(true)
         .w_full()
         .h_full()
-        .radius(30.0)
-        .clip_rounded(30.0)
+        // Win11 default window corner (8 DIP); square when maximized.
+        .radius(if maximized { 0.0 } else { 8.0 })
+        .clip_rounded(if maximized { 0.0 } else { 8.0 })
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
         .child(header)
