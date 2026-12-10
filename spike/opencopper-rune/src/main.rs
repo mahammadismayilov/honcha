@@ -27,10 +27,10 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, ImageCache, Key, KeyEvent, LineCap,
-    MessageDialog, Mods, Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape,
-    SharedWindowSpec, TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row,
-    text, text_input,
+    App, AppSpec, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, GesturePhase, ImageCache, Key,
+    KeyEvent, LineCap, MessageDialog, Mods, Phase, PointerButton, PointerPress, PopupItem, PopupMenu,
+    ScrollSpec, Shape, SharedWindowSpec, TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow,
+    canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::{HashMap, HashSet};
@@ -101,10 +101,20 @@ struct Sketch {
     /// View pan in world units (view-only; export ignores it).
     #[serde(default)]
     pan: (f32, f32),
+    /// View zoom: visible world width = 1/zoom of the export frame.
+    #[serde(default = "default_zoom")]
+    zoom: f32,
     #[serde(skip)]
     pan_start: (f32, f32),
+    /// Last measured canvas size in points (for wheel-delta conversion).
+    #[serde(skip)]
+    view_size: (f32, f32),
     #[serde(skip)]
     active: bool,
+}
+
+fn default_zoom() -> f32 {
+    1.0
 }
 
 impl Default for Sketch {
@@ -114,7 +124,9 @@ impl Default for Sketch {
             tool: Tool::Pen,
             color: 0x30363b,
             pan: (0.0, 0.0),
+            zoom: 1.0,
             pan_start: (0.0, 0.0),
+            view_size: (0.0, 0.0),
             active: false,
         }
     }
@@ -137,6 +149,15 @@ impl Sketch {
         {
             s.points.push(p);
         }
+    }
+
+    /// Multiply zoom by `factor`, keeping the view-center world point fixed.
+    fn zoom_about_center(&mut self, factor: f32) {
+        let old = self.zoom;
+        let new = (old * factor).clamp(0.25, 8.0);
+        let center = (self.pan.0 + 0.5 / old, self.pan.1 + 0.5 / old);
+        self.zoom = new;
+        self.pan = (center.0 - 0.5 / new, center.1 - 0.5 / new);
     }
 
     fn raster(&self) -> image::RgbaImage {
@@ -192,7 +213,7 @@ impl Sketch {
             }
             let scaled: Vec<[f32; 2]> = points
                 .iter()
-                .map(|(x, y)| [(x - self.pan.0) * 960.0, (y - self.pan.1) * 640.0])
+                .map(|(x, y)| [(x - self.pan.0) * self.zoom * 960.0, (y - self.pan.1) * self.zoom * 640.0])
                 .collect();
             let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
             // ~2.5pt at canvas size, expressed in 960x640 view_box units.
@@ -252,6 +273,7 @@ struct State {
     cache: Option<ImageCache>,
     settings_window: Option<WindowHandle>,
     sketch_window: Option<WindowHandle>,
+    sketch_window_open: bool,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
@@ -330,6 +352,7 @@ fn init() -> State {
         cache: None,
         settings_window: None,
         sketch_window: None,
+        sketch_window_open: false,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
@@ -628,6 +651,7 @@ impl State {
     fn open_sketch_window(&mut self) {
         match &self.sketch_window {
             Some(handle) => {
+                self.sketch_window_open = true;
                 handle.open();
                 self.drawing_open = false;
             }
@@ -1182,8 +1206,8 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                 Phase::Down => s.sketch.pan_start = s.sketch.pan,
                 Phase::Move => {
                     s.sketch.pan = (
-                        s.sketch.pan_start.0 - d.dx / d.w.max(1.0),
-                        s.sketch.pan_start.1 - d.dy / d.h.max(1.0),
+                        s.sketch.pan_start.0 - d.dx / d.w.max(1.0) / s.sketch.zoom,
+                        s.sketch.pan_start.1 - d.dy / d.h.max(1.0) / s.sketch.zoom,
                     );
                 }
                 Phase::Up => {
@@ -1196,8 +1220,8 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
             },
             _ => {
                 let p = (
-                    (s.sketch.pan.0 + d.x / d.w.max(1.0)).clamp(-2.0, 3.0),
-                    (s.sketch.pan.1 + d.y / d.h.max(1.0)).clamp(-2.0, 3.0),
+                    (s.sketch.pan.0 + d.x / d.w.max(1.0) / s.sketch.zoom).clamp(-2.0, 3.0),
+                    (s.sketch.pan.1 + d.y / d.h.max(1.0) / s.sketch.zoom).clamp(-2.0, 3.0),
                 );
                 match d.phase {
                     Phase::Down => s.sketch.down(p),
@@ -1208,6 +1232,32 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                     _ => s.sketch.moved(p),
                 }
             }
+        })
+        .on_layout(|s: &mut State, r: [f32; 4]| {
+            s.sketch.view_size = (r[2], r[3]);
+        })
+        .on_wheel(|s: &mut State, ev, _tx| {
+            // Two-finger touchpad scroll (and mouse wheel over the canvas):
+            // content follows the fingers, so pan moves against the delta.
+            let (w, h) = if s.sketch.view_size.0 > 0.0 {
+                s.sketch.view_size
+            } else {
+                (384.0, 300.0)
+            };
+            s.sketch.pan.0 -= (ev.dx / w) / s.sketch.zoom;
+            s.sketch.pan.1 -= (ev.dy / h) / s.sketch.zoom;
+            if matches!(ev.phase, GesturePhase::Ended) {
+                s.persist_sketch();
+            }
+            true
+        })
+        .on_magnify(|s: &mut State, ev, _tx| {
+            // Trackpad pinch (and Ctrl+wheel): zoom about the view center.
+            s.sketch.zoom_about_center(1.0 + ev.delta);
+            if matches!(ev.phase, GesturePhase::Ended) {
+                s.persist_sketch();
+            }
+            true
         });
     let canvas_el = canvas_el.grow(1.0).min_h(if in_window { 200.0 } else { 180.0 });
     let mut panel = col()
@@ -1260,6 +1310,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
                 .child(
                     text_button("tool-reset-view", "Reset view", MUTED).on_press(|s: &mut State| {
                         s.sketch.pan = (0.0, 0.0);
+                        s.sketch.zoom = 1.0;
                     }),
                 ),
         )
@@ -1297,6 +1348,15 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool) -> El {
 fn sketch_on_close(s: &mut State, _tx: &mut Tx) {
     // Closing or docking the sketch window returns to the in-app panel.
     s.drawing_open = true;
+}
+
+fn sketch_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
+    if visible {
+        s.sketch_window_open = true;
+    } else if s.sketch_window_open {
+        s.sketch_window_open = false;
+        s.drawing_open = true;
+    }
 }
 
 fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
@@ -2093,7 +2153,8 @@ fn main() {
     .options(WindowOptions::default().transparent(true).visible(false).min_size((480.0, 360.0)))
     .keep_running()
     .on_key_capture(settings_key_capture)
-    .on_close(sketch_on_close);
+    .on_close(sketch_on_close)
+    .on_visibility(sketch_on_visibility);
     let mut app = App::new(spec);
     let settings_handle = app.shared_window(sec_spec);
     let sketch_handle = app.shared_window(sketch_spec);
@@ -2167,6 +2228,7 @@ mod tests {
             cache: None,
             settings_window: None,
             sketch_window: None,
+            sketch_window_open: false,
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
@@ -2310,6 +2372,18 @@ mod tests {
         s.move_selected(new_section);
         assert_eq!(s.store.data.notes[0].section_id, new_section);
         assert_eq!(s.status, "Notes moved.");
+    }
+
+    #[test]
+    fn sketch_zoom_about_center_keeps_center_fixed() {
+        let mut sketch = Sketch::default();
+        sketch.zoom_about_center(2.0);
+        assert_eq!(sketch.zoom, 2.0);
+        assert_eq!(sketch.pan, (0.25, 0.25));
+        // World point at view center stays at view center after zooming.
+        assert_eq!(sketch.pan.0 + 0.5 / sketch.zoom, 0.5);
+        sketch.zoom_about_center(100.0);
+        assert_eq!(sketch.zoom, 8.0, "zoom clamps");
     }
 
     #[test]
