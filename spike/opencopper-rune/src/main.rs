@@ -15,7 +15,7 @@ use opencopper::{
 };
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
-use rune::{App, AppSpec, CloseResponse, Color, Cx, El, ScrollSpec, Titlebar, Tx, WindowOptions, col, el, row, text};
+use rune::{App, AppSpec, CloseResponse, Color, Cx, El, LineCap, ScrollSpec, Shape, Titlebar, Tx, WindowOptions, canvas, col, el, row, text};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -146,15 +146,45 @@ fn small() -> tok::TextStyle {
     tok::TextStyle::new(11.0, 400.0)
 }
 
-fn caption_button(glyph: &'static str, label: &'static str, action: WindowAction) -> El {
+#[derive(Clone, Copy)]
+enum ChromeIcon {
+    Minimize,
+    Maximize,
+    Restore,
+    Close,
+}
+
+/// Vector caption icons matching the GPUI app's canvas-drawn chrome:
+/// 1.2pt strokes in a 14pt box, MUTED. (Text glyphs rendered visibly
+/// worse — thin, baseline-off — in the first spike build.)
+fn chrome_icon(icon: ChromeIcon) -> El {
+    let stroke = c(MUTED);
+    let shape = match icon {
+        ChromeIcon::Minimize => Shape::new().line([3.0, 7.0], [11.0, 7.0], 1.2, LineCap::Butt, stroke),
+        ChromeIcon::Maximize => Shape::new()
+            .stroke(&[[3.0, 3.0], [11.0, 3.0], [11.0, 11.0], [3.0, 11.0], [3.0, 3.0]], 1.2, stroke),
+        ChromeIcon::Restore => Shape::new()
+            .stroke(&[[3.0, 4.5], [9.5, 4.5], [9.5, 11.0], [3.0, 11.0], [3.0, 4.5]], 1.2, stroke)
+            .stroke(&[[5.0, 2.0], [12.0, 2.0], [12.0, 9.0]], 1.2, stroke),
+        ChromeIcon::Close => Shape::new()
+            .line([4.0, 4.0], [10.0, 10.0], 1.2, LineCap::Butt, stroke)
+            .line([10.0, 4.0], [4.0, 10.0], 1.2, LineCap::Butt, stroke),
+    };
+    canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
+}
+
+fn caption_button(icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
     el()
         .key(label)
         .role("button")
         .label(label)
         .size(30.0, 30.0)
         .center()
+        // Square hover slot; the pill's clip_rounded defines the outer curve,
+        // mirroring the GPUI shared-pill hover.
+        .hover_fill(c("#d5dade"))
         .on_press(move |_s: &mut State| window_action(action))
-        .child(text(glyph).font(type_::BODY).color(c(MUTED)))
+        .child(chrome_icon(icon))
 }
 
 fn note_card(note: &Note, selected: bool) -> El {
@@ -217,7 +247,12 @@ fn note_card(note: &Note, selected: bool) -> El {
         })
 }
 
-fn view(s: &State, _cx: &mut Cx<State>) -> El {
+fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized_icon = if cx.is_maximized() {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
     // Header: search pill + settings gear + caption pill. The row is the
     // titlebar band: `.window_drag()` moves the window (and double-click
     // maximizes) while interactive children keep their presses.
@@ -263,10 +298,11 @@ fn view(s: &State, _cx: &mut Cx<State>) -> El {
             row()
                 .key("caption-pill")
                 .radius(15.0)
+                .clip_rounded(15.0)
                 .fill(c(CARD))
-                .child(caption_button("—", "Minimize", WindowAction::Minimize))
-                .child(caption_button("□", "Maximize", WindowAction::ToggleMaximize))
-                .child(caption_button("×", "Close", WindowAction::Close)),
+                .child(caption_button(ChromeIcon::Minimize, "Minimize", WindowAction::Minimize))
+                .child(caption_button(maximized_icon, "Maximize", WindowAction::ToggleMaximize))
+                .child(caption_button(ChromeIcon::Close, "Close", WindowAction::Close)),
         );
 
     // Notes, grouped by section like the GPUI `visible()` grouping (minus
