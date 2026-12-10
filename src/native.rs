@@ -9,6 +9,7 @@ pub enum NativeEvent {
     Captured(String, String),
     Show,
     Toggle,
+    Quit,
     CaptureRequest(isize),
     Status(String),
     Attention(String),
@@ -154,7 +155,7 @@ mod windows_impl {
     };
     use windows::{
         Win32::{
-            Foundation::{GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM},
+            Foundation::{GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
             Graphics::Gdi::{
                 BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreatePalette, DeleteEnhMetaFile,
                 DeleteMetaFile, DeleteObject, GetEnhMetaFileBits, GetMetaFileBitsEx, GetObjectW,
@@ -234,6 +235,25 @@ mod windows_impl {
             return;
         }
         APP_WINDOW.store(handle, Ordering::Relaxed);
+        // The Rune window is created as a layered tool window, which keeps it off
+        // the taskbar entirely. Give it a taskbar button (WS_EX_APPWINDOW) so the
+        // taskbar icon's right-click system menu works like the GPUI build.
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            let next = (ex & !WS_EX_TOOLWINDOW.0) | WS_EX_APPWINDOW.0;
+            if next != ex {
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next as isize);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+                );
+            }
+        }
         // DirectComposition owns the visible shape through premultiplied alpha.
         // A GDI window region would add a separate integer-coordinate mask.
     }
@@ -987,12 +1007,56 @@ mod windows_impl {
         }
     }
     const TRAY_MESSAGE: u32 = WM_APP + 1;
+    const TRAY_CMD_SHOW: usize = (WM_APP + 2) as usize;
+    const TRAY_CMD_QUIT: usize = (WM_APP + 3) as usize;
     unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-        if msg == TRAY_MESSAGE && [WM_LBUTTONUP, WM_RBUTTONUP].contains(&(lp.0 as u32)) {
-            output(NativeEvent::Show);
+        if msg == TRAY_MESSAGE {
+            match lp.0 as u32 {
+                WM_LBUTTONUP => {
+                    output(NativeEvent::Show);
+                    return LRESULT(0);
+                }
+                WM_RBUTTONUP => {
+                    unsafe { show_tray_menu(hwnd) };
+                    return LRESULT(0);
+                }
+                _ => {}
+            }
+        }
+        if msg == WM_COMMAND {
+            match wp.0 {
+                TRAY_CMD_SHOW => output(NativeEvent::Show),
+                TRAY_CMD_QUIT => output(NativeEvent::Quit),
+                _ => {}
+            }
             return LRESULT(0);
         }
         unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+    unsafe fn show_tray_menu(hwnd: HWND) {
+        unsafe {
+            let Ok(menu) = CreatePopupMenu() else {
+                return;
+            };
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, w!("Show OpenCopper"));
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("Quit OpenCopper"));
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            // Required so TrackPopupMenu dismisses on click-away and the command
+            // is delivered to this window.
+            let _ = SetForegroundWindow(hwnd);
+            let _ = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_LEFTALIGN,
+                pt.x,
+                pt.y,
+                None,
+                hwnd,
+                None,
+            );
+            let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+            let _ = DestroyMenu(menu);
+        }
     }
     pub fn configure_gestures(settings: &crate::model::Settings) {
         if let Ok(mut taps) = TAPS

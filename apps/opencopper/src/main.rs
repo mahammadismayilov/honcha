@@ -953,6 +953,7 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 s.composer_open = true;
                 tx.focus("composer", false);
             }
+            NativeEvent::Quit => tx.quit(),
             NativeEvent::Toggle => {
                 if native.is_focused() {
                     native.hide();
