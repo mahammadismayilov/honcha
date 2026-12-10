@@ -15,6 +15,14 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd2
 # app untouched. default-features=false drops gpui/gpui-component/rfd;
 # model.rs + native.rs (Win32) are the `--no-default-features` build.
 opencopper = { path = "../..", default-features = false }
+anyhow = "1"
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = false, features = ["markdown", "syntax"] }
+# Version anchor (not used directly): gpu-allocator's `windows` requirement
+# is a wide range, and cargo may resolve its edge to 0.61.3 while wgpu-hal
+# uses 0.62.2 — duplicate-type errors across the D3D12 FFI boundary.
+# Pinning here forces gpu-allocator onto wgpu-hal's 0.62.2; opencopper's
+# `windows = "0.61"` stays a separate, incompatible copy as before.
+windows = "=0.62.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 # Rune's forks, pinned to the same rev as the rune dependency above.

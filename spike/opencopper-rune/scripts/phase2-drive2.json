@@ -1,0 +1,8 @@
+{"events": [
+  {"t": 0.10, "type": "tap", "key": "composer"},
+  {"t": 0.25, "type": "type", "text": "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten", "every": 0.015},
+  {"t": 2.00, "type": "key", "name": "Home", "cmd": true},
+  {"t": 2.20, "type": "type", "text": "START-", "every": 0.03},
+  {"t": 2.60, "type": "key", "name": "End", "cmd": true},
+  {"t": 2.80, "type": "type", "text": "-END", "every": 0.03}
+]}

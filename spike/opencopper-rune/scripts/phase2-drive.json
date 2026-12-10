@@ -1,0 +1,8 @@
+{"events": [
+  {"t": 0.10, "type": "tap", "key": "composer"},
+  {"t": 0.30, "type": "type", "text": "Typed headlessly", "every": 0.03},
+  {"t": 1.10, "type": "key", "name": "Enter", "cmd": true},
+  {"t": 1.40, "type": "tap", "key": "search"},
+  {"t": 1.60, "type": "type", "text": "headlessly", "every": 0.03},
+  {"t": 2.20, "type": "key", "name": "Escape"}
+]}
