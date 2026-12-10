@@ -1,18 +1,20 @@
-//! Phase 2 of the GPUI -> Rune spike: real text
-//! entry and note interactions on top of the Phase 1 shell.
+//! Phase 3 of the GPUI -> Rune spike: parity sweep.
 //!
-//! - Composer: multiline `TextEdit`, `auto_grow(1, 8)`, Enter = newline,
-//!   Ctrl+Enter = save via field `on_submit`; toolbar reveals on focus /
-//!   editing / dirty / pending attachments (GPUI `composer_open` semantics).
-//! - Search: single-line `TextEdit`, live filter ported from GPUI `visible()`.
-//! - Notes: rune-kit Markdown rendering; checkbox done-toggle; click select,
-//!   Ctrl/cmd-click toggle multi-select (`Tx::mods()` at press time).
-//! - Keys: `on_key_capture` for Ctrl+Q / Escape ladder / Ctrl+K / Ctrl+N;
-//!   `on_key` fallback for Ctrl+Enter-send / Ctrl+C-copy / Ctrl+M-merge, so a
-//!   focused editor always gets its own Ctrl+C first (GPUI `&& !Input`).
+//! - Context menus (header + note) via `Tx::popup_menu` with checked /
+//!   disabled items and a "Move to" submenu; delete & import confirmations
+//!   via synchronous `MessageDialog` (same blocking shape as GPUI's rfd).
+//! - Sketch panel replacing the notes list while open: Pen/Box/Ellipse,
+//!   colors, undo, PNG attach, and copy-image via `ImageCache::rgba` +
+//!   `Tx::copy_image`. Stroke model/rasterizer ported from GPUI sketch.rs.
+//! - Settings as a `shared_window` over the same State (480x620, own
+//!   titlebar/caption pill with Tx window actions, General/Shortcuts tabs,
+//!   live pin + gesture application, backup export/import, open data folder).
+//! - New-section inline row; attachment chips open their file (`Tx::open_path`).
+//! - Escape ladder extended: section row / sketch panel close before
+//!   selection-clear and hide.
 //!
-//! Still Phase 3: context menus, sketch panel, settings window, open-file
-//! capture from header menu, entrance/selection motion polish.
+//! Motion (toolbar/sketch transitions) remains instant-swap for now; the
+//! 180ms GPUI transitions are a follow-up polish item, not a Phase 3 gate.
 //!
 //! Data safety: $OPENCOPPER_DATA_DIR if set, else temp `opencopper-rune-spike`.
 
@@ -25,8 +27,9 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppSpec, CloseResponse, Color, Cx, El, FileDialogOptions, Key, KeyEvent, LineCap, Mods, ScrollSpec,
-    Shape, TextEdit, Titlebar, Tx, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
+    App, AppSpec, CloseResponse, Color, Cursor, Cx, El, FileDialogOptions, ImageCache, Key, KeyEvent, LineCap,
+    MessageDialog, Mods, Phase, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec,
+    TextEdit, Titlebar, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 use std::collections::{HashMap, HashSet};
@@ -66,19 +69,177 @@ fn window_action(action: WindowAction) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Sketch (ported from the GPUI app's src/sketch.rs; canvas rendering is
+// Rune Shape strokes instead of GPUI PathBuilder, model/rasterizer same).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+struct Stroke {
+    points: Vec<(f32, f32)>,
+    color: u32,
+    tool: Tool,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tool {
+    Pen,
+    Box,
+    Ellipse,
+}
+
+#[derive(Clone)]
+struct Sketch {
+    strokes: Vec<Stroke>,
+    tool: Tool,
+    color: u32,
+    active: bool,
+}
+
+impl Default for Sketch {
+    fn default() -> Self {
+        Self {
+            strokes: vec![],
+            tool: Tool::Pen,
+            color: 0x30363b,
+            active: false,
+        }
+    }
+}
+
+impl Sketch {
+    fn down(&mut self, p: (f32, f32)) {
+        self.strokes.push(Stroke {
+            points: vec![p],
+            color: self.color,
+            tool: self.tool,
+        });
+        self.active = true;
+    }
+
+    fn moved(&mut self, p: (f32, f32)) {
+        if self.active
+            && let Some(s) = self.strokes.last_mut()
+            && s.points.len() < 10000
+        {
+            s.points.push(p);
+        }
+    }
+
+    fn raster(&self) -> image::RgbaImage {
+        let mut image = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
+        for stroke in &self.strokes {
+            let points = path_points(stroke);
+            let color = image::Rgba([
+                ((stroke.color >> 16) & 255) as u8,
+                ((stroke.color >> 8) & 255) as u8,
+                (stroke.color & 255) as u8,
+                255,
+            ]);
+            for pair in points.windows(2) {
+                let (x0, y0) = (pair[0].0 * 959., pair[0].1 * 639.);
+                let (x1, y1) = (pair[1].0 * 959., pair[1].1 * 639.);
+                let count = ((x1 - x0).abs().max((y1 - y0).abs()) as usize).max(1);
+                for i in 0..=count {
+                    let t = i as f32 / count as f32;
+                    let (x, y) = ((x0 + (x1 - x0) * t) as i32, (y0 + (y1 - y0) * t) as i32);
+                    for dx in -2..=2 {
+                        for dy in -2..=2 {
+                            if dx * dx + dy * dy <= 4
+                                && (0..960).contains(&(x + dx))
+                                && (0..640).contains(&(y + dy))
+                            {
+                                image.put_pixel((x + dx) as u32, (y + dy) as u32, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        image
+    }
+
+    fn png(&self) -> anyhow::Result<Vec<u8>> {
+        let mut output = std::io::Cursor::new(Vec::new());
+        self.raster().write_to(&mut output, image::ImageFormat::Png)?;
+        Ok(output.into_inner())
+    }
+
+    fn rgba(&self) -> (u32, u32, Vec<u8>) {
+        let image = self.raster();
+        (960, 640, image.into_raw())
+    }
+
+    fn shape(&self) -> Shape {
+        let mut shape = Shape::new();
+        for stroke in &self.strokes {
+            let points = path_points(stroke);
+            if points.len() < 2 {
+                continue;
+            }
+            let scaled: Vec<[f32; 2]> = points.iter().map(|(x, y)| [x * 960.0, y * 640.0]).collect();
+            let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
+            // ~2.5pt at canvas size, expressed in 960x640 view_box units.
+            shape = shape.stroke(scaled, 7.0, color);
+        }
+        shape.view_box(960.0, 640.0)
+    }
+}
+
+fn path_points(s: &Stroke) -> Vec<(f32, f32)> {
+    let Some(a) = s.points.first().copied() else {
+        return vec![];
+    };
+    let b = s.points.last().copied().unwrap_or(a);
+    match s.tool {
+        Tool::Pen => {
+            if s.points.len() == 1 {
+                vec![a, (a.0 + 0.001, a.1 + 0.001)]
+            } else {
+                s.points.clone()
+            }
+        }
+        Tool::Box => vec![a, (b.0, a.1), b, (a.0, b.1), a],
+        Tool::Ellipse => (0..=64)
+            .map(|i| {
+                let angle = i as f32 / 64. * std::f32::consts::TAU;
+                (0.5 * (a.0 + b.0) + 0.5 * (b.0 - a.0) * angle.cos(), 0.5 * (a.1 + b.1) + 0.5 * (b.1 - a.1) * angle.sin())
+            })
+            .collect(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// State
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum SettingsTab {
+    General,
+    Shortcuts,
+}
+
 struct State {
     store: Store,
     native: Option<Native>,
+    cache: Option<ImageCache>,
+    settings_window: Option<WindowHandle>,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
     search: TextEdit,
     composer: TextEdit,
+    section_name: TextEdit,
     composer_open: bool,
+    section_open: bool,
+    drawing_open: bool,
     editing: Option<Uuid>,
     pending: Vec<Attachment>,
     show_done: bool,
     all: bool,
+    sketch: Sketch,
+    settings_tab: SettingsTab,
+    settings_notice: String,
 }
 
 fn headless() -> bool {
@@ -137,17 +298,29 @@ fn init() -> State {
     State {
         store,
         native,
+        cache: None,
+        settings_window: None,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
         search: TextEdit::default(),
         composer: TextEdit::default(),
+        section_name: TextEdit::default(),
         composer_open: false,
+        section_open: false,
+        drawing_open: false,
         editing: None,
         pending: vec![],
         show_done: false,
         all: true,
+        sketch: Sketch::default(),
+        settings_tab: SettingsTab::General,
+        settings_notice: String::new(),
     }
+}
+
+fn setup_cache(s: &mut State, waker: Waker) {
+    s.cache = Some(ImageCache::new(waker));
 }
 
 impl State {
@@ -221,9 +394,7 @@ impl State {
         self.report(result, "Saved on this device.");
     }
 
-    /// Port of GPUI `edit_note` (draft-dirty guard included). Entry point is
-    /// the note context menu in Phase 3; the state flow lands now.
-    #[allow(dead_code)] // entry point arrives with the Phase 3 context menu
+    /// Port of GPUI `edit_note` (draft-dirty guard included).
     fn edit_note(&mut self, id: Uuid, text: String, tx: &mut Tx) {
         if self.editing != Some(id)
             && (!self.composer.text.trim().is_empty() || !self.pending.is_empty())
@@ -258,6 +429,20 @@ impl State {
         .into();
     }
 
+    fn copy_as_list(&mut self, tx: &mut Tx) {
+        let text = self
+            .store
+            .data
+            .notes
+            .iter()
+            .filter(|n| self.selected.contains(&n.id))
+            .map(|n| format!("- {}", n.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.copy(text);
+        self.status = "Copied as a list.".into();
+    }
+
     fn send_notes(&mut self, tx: &mut Tx) {
         if self.selected.is_empty() {
             return;
@@ -282,6 +467,60 @@ impl State {
         self.report(result, "Notes merged.");
     }
 
+    fn mark_selected_done(&mut self, done: bool) {
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            for n in &mut d.notes {
+                if ids.contains(&n.id) {
+                    n.done = done;
+                }
+            }
+            Ok(())
+        });
+        self.selected.clear();
+        self.report(result, "");
+    }
+
+    fn move_selected(&mut self, section_id: Uuid) {
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            for n in &mut d.notes {
+                if ids.contains(&n.id) {
+                    n.section_id = section_id;
+                }
+            }
+            Ok(())
+        });
+        self.report(result, "Notes moved.");
+    }
+
+    fn delete_selected(&mut self, confirmed: bool) {
+        if !confirmed || self.selected.is_empty() {
+            return;
+        }
+        let ids = self.selected.clone();
+        let result = self.store.change(|d| {
+            d.notes.retain(|n| !ids.contains(&n.id));
+            Ok(())
+        });
+        if result.is_ok() {
+            self.selected.clear();
+        }
+        self.report(result, "Notes deleted.");
+    }
+
+    fn capture_clipboard(&mut self, tx: &mut Tx) {
+        tx.read_clipboard(|s: &mut State, content, _tx| {
+            let text = content.text().to_string();
+            let result = if text.is_empty() {
+                Err(anyhow::anyhow!("Copy some text first"))
+            } else {
+                s.store.add(text, "Clipboard".into(), vec![]).map(|_| ())
+            };
+            s.report(result, "Captured from clipboard.");
+        });
+    }
+
     fn attach_files(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions {
             title: "Attach context to your prompt".into(),
@@ -299,9 +538,106 @@ impl State {
         });
     }
 
-    /// Escape ladder (GPUI `escape`): section/sketch panels join in Phase 3.
+    fn attach_sketch(&mut self) {
+        let result = (|| -> anyhow::Result<()> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos();
+            let file = std::env::temp_dir().join(format!("opencopper-sketch-{nanos}.png"));
+            std::fs::write(&file, self.sketch.png()?)?;
+            let mut attachment = self.store.attach(&file)?;
+            attachment.name = "Sketch.png".into();
+            self.pending.push(attachment);
+            self.drawing_open = false;
+            Ok(())
+        })();
+        self.report(result, "Sketch attached to your draft.");
+    }
+
+    fn copy_sketch_image(&mut self, tx: &mut Tx) {
+        let (w, h, bytes) = self.sketch.rgba();
+        match &self.cache {
+            Some(cache) => {
+                let image = cache.rgba(w, h, bytes);
+                tx.copy_image(&image);
+                self.status = "Sketch copied. Paste into your prompt composer.".into();
+            }
+            None => {
+                self.status = "Image clipboard is available on Windows. Attach the sketch to save a PNG here.".into();
+            }
+        }
+    }
+
+    fn add_section(&mut self) {
+        let name = self.section_name.text.clone();
+        let result = self.store.section(name);
+        if result.is_ok() {
+            self.section_open = false;
+            self.all = true;
+            self.section_name = TextEdit::default();
+        }
+        self.report(result, "Section created.");
+    }
+
+    fn open_settings(&mut self) {
+        match &self.settings_window {
+            Some(handle) => handle.open(),
+            None => self.status = "Settings unavailable.".into(),
+        }
+    }
+
+    fn toggle_pin(&mut self) {
+        let enabled = !self.store.data.settings.always_on_top;
+        let result = self
+            .store
+            .change(|data| {
+                data.settings.always_on_top = enabled;
+                Ok(())
+            })
+            .and_then(|()| Ok(()));
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.pin(enabled);
+        }
+        self.report(result, "Preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn toggle_double_shift(&mut self) {
+        let result = self.store.change(|data| {
+            data.settings.double_shift = !data.settings.double_shift;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.gestures(&self.store.data.settings);
+        }
+        self.report(result, "Shortcut preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn toggle_right_shift(&mut self) {
+        let result = self.store.change(|data| {
+            data.settings.right_shift_toggle = !data.settings.right_shift_toggle;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.gestures(&self.store.data.settings);
+        }
+        self.report(result, "Shortcut preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
     fn escape_ladder(&mut self) -> bool {
-        if !self.selected.is_empty() {
+        if self.section_open || self.drawing_open {
+            self.section_open = false;
+            self.drawing_open = false;
+        } else if !self.selected.is_empty() {
             self.selected.clear();
         } else if let Some(native) = &self.native {
             native.hide();
@@ -331,10 +667,22 @@ impl State {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
 /// Window-wide capture (runs before focused routing, skipped during IME
-/// composition): quit, Escape ladder, and focus jumps work from anywhere,
-/// matching the GPUI binding contexts.
+/// composition): quit, Escape ladder, and focus jumps work from anywhere.
+/// In the settings window only Ctrl+Q applies (its own capture closes on
+/// Escape); everything else belongs to that window's spec handler.
 fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.window_key() == Some("settings") {
+        if ev.is_command('q') {
+            tx.quit();
+            return true;
+        }
+        return false;
+    }
     if ev.is_command('q') {
         tx.quit();
         return true;
@@ -349,6 +697,18 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ev.is_command('n') {
         s.composer_open = true;
         tx.focus("composer", false);
+        return true;
+    }
+    false
+}
+
+fn settings_key_capture(_s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        tx.close_window();
+        return true;
+    }
+    if ev.is_command('q') {
+        tx.quit();
         return true;
     }
     false
@@ -420,6 +780,126 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     changed
 }
 
+// ---------------------------------------------------------------------------
+// Context menus
+// ---------------------------------------------------------------------------
+
+fn confirm_dialog(title: &str, detail: &str, ok: &str) -> bool {
+    // Synchronous modal, same blocking shape as GPUI's rfd MessageDialog.
+    MessageDialog::warning(title)
+        .detail(detail)
+        .ok_cancel(ok, "Cancel")
+        .show()
+        == Some(0)
+}
+
+fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
+    let Some(note) = s.store.data.notes.iter().find(|n| n.id == id).cloned() else {
+        return;
+    };
+    let done = note.done;
+    let expanded = !s.collapsed.contains(&id);
+    let selected_count = s.selected.len();
+    let mut move_menu = PopupMenu::new();
+    for section in &s.store.data.sections {
+        move_menu =
+            move_menu.item(PopupItem::new(format!("move-{}", section.id), section.name.clone()));
+    }
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("copy", "Copy"))
+        .item(PopupItem::new("copy-list", "Copy as List"))
+        .separator()
+        .item(PopupItem::new(
+            "toggle-done",
+            if done { "Mark as Not Done" } else { "Mark as Done" },
+        ))
+        .item(PopupItem::new("expand", if expanded { "Collapse" } else { "Expand" }))
+        .separator()
+        .item(PopupItem::new("edit", "Edit"))
+        .item(PopupItem::new("merge", "Merge Notes").enabled(selected_count >= 2))
+        .item(PopupItem::new("send", "Send to Previous App"))
+        .submenu("Move to", move_menu)
+        .separator()
+        .item(PopupItem::new("delete", "Delete"));
+    tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked {
+        Some("copy") => s.copy_notes(tx),
+        Some("copy-list") => s.copy_as_list(tx),
+        Some("toggle-done") => s.mark_selected_done(!done),
+        Some("expand") => {
+            if !s.collapsed.insert(id) {
+                s.collapsed.remove(&id);
+            }
+        }
+        Some("edit") => {
+            let text = s
+                .store
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.text.clone())
+                .unwrap_or_default();
+            s.edit_note(id, text, tx);
+        }
+        Some("merge") => s.merge_notes(),
+        Some("send") => s.send_notes(tx),
+        Some(picked) if picked.starts_with("move-") => {
+            if let Ok(section_id) = picked["move-".len()..].parse::<Uuid>() {
+                s.move_selected(section_id);
+            }
+        }
+        Some("delete") => {
+            if confirm_dialog(
+                "Delete selected notes?",
+                "Attached files remain in your data folder. Export a backup if you want to keep these notes.",
+                "Delete",
+            ) {
+                s.delete_selected(true);
+            }
+        }
+        _ => {}
+    });
+}
+
+fn open_header_menu(s: &mut State, press: PointerPress, tx: &mut Tx) {
+    let pin = s.store.data.settings.always_on_top;
+    let show_done = s.show_done;
+    let menu = PopupMenu::new()
+        .item(PopupItem::new("settings", "Settings"))
+        .separator()
+        .item(PopupItem::new("new-section", "New section"))
+        .item(PopupItem::new("show-done", "Show completed notes").checked(show_done))
+        .item(PopupItem::new("capture", "Capture clipboard"))
+        .separator()
+        .item(PopupItem::new("pin", "Always on Top").checked(pin))
+        .item(PopupItem::new("hide", "Hide Window"))
+        .item(PopupItem::new("quit", "Quit OpenCopper"));
+    tx.popup_menu(menu, press, |s: &mut State, picked, tx: &mut Tx| match picked {
+        Some("settings") => s.open_settings(),
+        Some("new-section") => {
+            s.section_open = true;
+            tx.focus("section-name", false);
+        }
+        Some("show-done") => {
+            s.show_done = !s.show_done;
+            s.selected.clear();
+        }
+        Some("capture") => s.capture_clipboard(tx),
+        Some("pin") => s.toggle_pin(),
+        Some("hide") => {
+            if let Some(native) = &s.native {
+                native.hide();
+            }
+        }
+        Some("quit") => tx.quit(),
+        _ => {}
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Chrome components
+// ---------------------------------------------------------------------------
+
 fn small() -> tok::TextStyle {
     tok::TextStyle::new(11.0, 400.0)
 }
@@ -476,6 +956,22 @@ fn caption_button(icon: ChromeIcon, label: &'static str, action: WindowAction) -
         .child(chrome_icon(icon))
 }
 
+fn caption_button_tx(
+    icon: ChromeIcon,
+    label: &'static str,
+    handler: impl Fn(&mut Tx) + 'static,
+) -> El {
+    el()
+        .key(label)
+        .role("button")
+        .label(label)
+        .size(30.0, 30.0)
+        .center()
+        .hover_fill(c("#d5dade"))
+        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
+        .child(chrome_icon(icon))
+}
+
 fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
     el()
         .key(key)
@@ -487,6 +983,10 @@ fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
         .hover_fill(c("#dce1e5"))
         .child(text(label).font(type_::LABEL).color(c(fg)))
 }
+
+// ---------------------------------------------------------------------------
+// Notes
+// ---------------------------------------------------------------------------
 
 fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
     let id = note.id;
@@ -531,10 +1031,28 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
         .gap(6.0)
         .child(body_text);
     for attachment in &note.attachments {
+        let attachment_id = attachment.id.clone();
         body = body.child(
-            text(format!("↗ {}", attachment.name))
-                .font(type_::LABEL)
-                .color(c(ACCENT)),
+            el()
+                .key(format!("file/{}", attachment.id))
+                .role("button")
+                .label("Open attachment")
+                .radius(6.0)
+                .px(8.0)
+                .py(4.0)
+                .hover_fill(c("#dce1e5"))
+                .on_press(move |s: &mut State, tx: &mut Tx| {
+                    if let Ok(path) = s.store.attachment_path(&attachment_id)
+                        && let Err(e) = tx.open_path(path)
+                    {
+                        s.status = e.to_string();
+                    }
+                })
+                .child(
+                    text(format!("↗ {}", attachment.name))
+                        .font(type_::LABEL)
+                        .color(c(ACCENT)),
+                ),
         );
     }
     el()
@@ -559,7 +1077,482 @@ fn note_card(note: &Note, selected: bool, collapsed: bool) -> El {
                 s.selected.insert(id);
             }
         })
+        .on_secondary_press(move |s: &mut State, press, tx: &mut Tx| {
+            if !s.selected.contains(&id) {
+                s.selected.clear();
+                s.selected.insert(id);
+            }
+            tx.focus("root", false);
+            open_note_menu(s, id, press, tx);
+        })
 }
+
+// ---------------------------------------------------------------------------
+// Sketch panel
+// ---------------------------------------------------------------------------
+
+fn sketch_panel(s: &State) -> El {
+    let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
+        let mut b = text_button(key, label, INK);
+        if s.sketch.tool == tool {
+            b = b.fill(c("#dce1e5"));
+        }
+        b.on_press(move |s: &mut State| s.sketch.tool = tool)
+    };
+    let mut colors = row().key("sketch-colors").gap(8.0);
+    for (i, color) in [ACCENT, INK, "#64876d", "#557ab1", "#c05555"].iter().enumerate() {
+        let hex = if let Ok(v) = u32::from_str_radix(color.trim_start_matches('#'), 16) {
+            v
+        } else {
+            0x007aff
+        };
+        let active = s.sketch.color == hex;
+        colors = colors.child(
+            el()
+                .key(format!("color-{i}"))
+                .role("button")
+                .label("Sketch color")
+                .size(18.0, 18.0)
+                .radius(9.0)
+                .fill(c(color))
+                .border(2.0, if active { c(ACCENT) } else { Color::TRANSPARENT })
+                .on_press(move |s: &mut State| s.sketch.color = hex),
+        );
+    }
+    col()
+        .key("sketch-panel")
+        .w_full()
+        .gap(12.0)
+        .px(14.0)
+        .pb(14.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text("A quick sketch").font(type_::BODY).color(c(INK)))
+                .child(el().grow(1.0))
+                .child(
+                    text_button("close-sketch", "×", MUTED)
+                        .on_press(|s: &mut State| s.drawing_open = false),
+                ),
+        )
+        .child(
+            row()
+                .key("sketch-tools")
+                .gap(4.0)
+                .child(tool_button("tool-pen", "Pen", Tool::Pen))
+                .child(tool_button("tool-box", "Box", Tool::Box))
+                .child(tool_button("tool-ellipse", "Circle", Tool::Ellipse))
+                .child(
+                    text_button("tool-undo", "Undo", MUTED)
+                        .on_press(|s: &mut State| {
+                            s.sketch.strokes.pop();
+                        }),
+                ),
+        )
+        .child(colors)
+        .child(
+            canvas(s.sketch.shape())
+                .key("sketch-canvas")
+                .w_full()
+                .h(260.0)
+                .radius(WINDOW_RADIUS)
+                .fill(Color::WHITE)
+                .border(1.0, c(LINE))
+                .clip_rounded(WINDOW_RADIUS)
+                .cursor(Cursor::Crosshair)
+                .on_drag(|s: &mut State, d, _tx| {
+                    let p = (
+                        (d.x / d.w.max(1.0)).clamp(0.0, 1.0),
+                        (d.y / d.h.max(1.0)).clamp(0.0, 1.0),
+                    );
+                    match d.phase {
+                        Phase::Down => s.sketch.down(p),
+                        _ => s.sketch.moved(p),
+                    }
+                }),
+        )
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(
+                    text_button("copy-sketch", "Copy image", MUTED)
+                        .on_press(|s: &mut State, tx: &mut Tx| s.copy_sketch_image(tx)),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    el()
+                        .key("attach-sketch")
+                        .role("button")
+                        .label("Attach sketch")
+                        .radius(6.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .fill(c(INK))
+                        .hover_fill(c("#3a4147"))
+                        .on_press(|s: &mut State| s.attach_sketch())
+                        .child(text("Attach sketch").font(type_::LABEL).color(c(CARD))),
+                ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Settings window (shared state with the primary window)
+// ---------------------------------------------------------------------------
+
+fn settings_group(title: &str, rows: Vec<El>) -> El {
+    let mut g = col()
+        .key(format!("group-{title}"))
+        .w_full()
+        .radius(WINDOW_RADIUS)
+        .fill(c(CARD))
+        .px(16.0)
+        .py(12.0)
+        .gap(4.0)
+        .child(text(title).font(small()).color(c(MUTED)));
+    for row_el in rows {
+        g = g.child(row_el);
+    }
+    g
+}
+
+fn toggle_row(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    enabled: bool,
+    handler: impl Fn(&mut State, &mut Tx) + 'static,
+) -> El {
+    let knob = el().size(14.0, 14.0).radius(7.0).fill(Color::WHITE);
+    let track = row()
+        .key("track")
+        .w(34.0)
+        .h(20.0)
+        .radius(10.0)
+        .fill(if enabled { c(ACCENT) } else { c("#c5cbd0") })
+        .px(3.0)
+        .center_y()
+        .child(if enabled {
+            row().w_full().child(el().grow(1.0)).child(knob)
+        } else {
+            row().w_full().child(knob)
+        });
+    row()
+        .key(key)
+        .w_full()
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label).font(type_::BODY).color(c(INK)))
+                .child(text(description).font(small()).color(c(MUTED))),
+        )
+        .child(
+            el()
+                .key(format!("{key}-switch"))
+                .role("button")
+                .label(label)
+                .hover_fill(c("#d5dade"))
+                .radius(10.0)
+                .on_press(handler)
+                .child(track),
+        )
+}
+
+fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
+    let maximized = cx.is_maximized();
+    let outer = window_radius(maximized);
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    let settings = &s.store.data.settings;
+
+    let general = col()
+        .key("settings-general")
+        .w_full()
+        .gap(16.0)
+        .child(settings_group(
+            "Window",
+            vec![toggle_row(
+                "pin",
+                "Always on top",
+                "Keep your notes above other windows.",
+                settings.always_on_top,
+                |s: &mut State, _tx| s.toggle_pin(),
+            )],
+        ))
+        .child(settings_group(
+            "Capture shortcuts",
+            vec![
+                toggle_row(
+                    "double-shift",
+                    "Double-tap Left Shift",
+                    "Capture selected text from another app.",
+                    settings.double_shift,
+                    |s: &mut State, _tx| s.toggle_double_shift(),
+                ),
+                toggle_row(
+                    "right-shift",
+                    "Double-tap Right Shift",
+                    "Show or hide your notes window.",
+                    settings.right_shift_toggle,
+                    |s: &mut State, _tx| s.toggle_right_shift(),
+                ),
+            ],
+        ))
+        .child(settings_group(
+            "Backups",
+            vec![
+                el()
+                    .key("backup-note")
+                    .pb(8.0)
+                    .child(
+                        text("Notes stay on this device. Backups include attachments.")
+                            .font(small())
+                            .color(c(MUTED)),
+                    ),
+                row()
+                    .key("backup-actions")
+                    .gap(8.0)
+                    .child(
+                        el()
+                            .key("export")
+                            .role("button")
+                            .label("Export backup")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let options = FileDialogOptions {
+                                    title: "Export OpenCopper backup".into(),
+                                    file_name: Some("OpenCopper-backup.json".into()),
+                                    ..Default::default()
+                                };
+                                tx.save_file(options, |s: &mut State, result, _tx| {
+                                    let r = match result {
+                                        Ok(Some(path)) => s.store.export(&path),
+                                        Ok(None) => Ok(()),
+                                        Err(e) => Err(anyhow::anyhow!(e.to_string())),
+                                    };
+                                    s.report(r, "Backup exported, including attachments.");
+                                    s.settings_notice = s.status.clone();
+                                });
+                            })
+                            .child(text("Export backup").font(type_::LABEL).color(c(INK))),
+                    )
+                    .child(
+                        el()
+                            .key("import")
+                            .role("button")
+                            .label("Restore backup")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|_s: &mut State, tx: &mut Tx| {
+                                let options = FileDialogOptions {
+                                    title: "Restore OpenCopper backup".into(),
+                                    filters: vec![("OpenCopper backup".into(), vec!["json".into()])],
+                                    ..Default::default()
+                                };
+                                tx.open_files(options, |s: &mut State, result, _tx| {
+                                    if let Ok(Some(paths)) = result
+                                        && let Some(path) = paths.first()
+                                    {
+                                        let path = path.clone();
+                                        if confirm_dialog(
+                                            "Restore OpenCopper backup?",
+                                            "Replace your current notes? Your previous notes file will remain as notes.json.bak. Export a full backup first to preserve attachments separately.",
+                                            "Restore",
+                                        ) {
+                                            let r = s.store.import(&path);
+                                            if r.is_ok()
+                                                && let Some(native) = &s.native
+                                            {
+                                                native.gestures(&s.store.data.settings);
+                                            }
+                                            s.report(r, "Backup restored.");
+                                            s.settings_notice = s.status.clone();
+                                        }
+                                    }
+                                });
+                            })
+                            .child(text("Restore backup").font(type_::LABEL).color(c(INK))),
+                    )
+                    .child(
+                        el()
+                            .key("data-folder")
+                            .role("button")
+                            .label("Open data folder")
+                            .radius(6.0)
+                            .px(8.0)
+                            .py(4.0)
+                            .fill(c(BG))
+                            .hover_fill(c("#dce1e5"))
+                            .on_press(|s: &mut State, tx: &mut Tx| {
+                                let dir = s.store.directory.clone();
+                                if let Err(e) = tx.open_path(dir) {
+                                    s.status = e.to_string();
+                                    s.settings_notice = s.status.clone();
+                                }
+                            })
+                            .child(text("Open data folder").font(type_::LABEL).color(c(INK))),
+                    ),
+            ],
+        ))
+        .child(text("Changes are saved automatically. No account or telemetry.").font(small()).color(c(MUTED)));
+
+    let shortcuts = col()
+        .key("settings-shortcuts")
+        .w_full()
+        .gap(16.0)
+        .child(settings_group(
+            "Keyboard shortcuts",
+            [
+                ("Capture selected text", "Ctrl + Shift + Space"),
+                ("Show notes", "Ctrl + Alt + Space"),
+                ("Save draft / send selection", "Ctrl + Enter"),
+                ("Copy selected notes", "Ctrl + C"),
+                ("Merge selected notes", "Ctrl + M"),
+                ("Search notes", "Ctrl + K"),
+                ("New note", "Ctrl + N"),
+                ("Dismiss / hide notes", "Esc"),
+            ]
+            .iter()
+            .map(|(label, keys)| {
+                row()
+                    .key(format!("shortcut-{label}"))
+                    .w_full()
+                    .py(12.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(el().grow(1.0).min_w(0.0).child(text(*label).font(type_::BODY).color(c(INK))))
+                    .child(
+                        el()
+                            .radius(6.0)
+                            .fill(c(BG))
+                            .px(8.0)
+                            .py(4.0)
+                            .child(text(*keys).font(small()).color(c(MUTED))),
+                    )
+            })
+            .collect(),
+        ))
+        .child(
+            text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
+                .font(small())
+                .color(c(MUTED)),
+        );
+
+    let tab_button = |key: &'static str, label: &'static str, tab: SettingsTab| {
+        let active = s.settings_tab == tab;
+        el()
+            .key(key)
+            .role("button")
+            .label(label)
+            .radius(6.0)
+            .px(12.0)
+            .py(8.0)
+            .fill(if active { c(CARD) } else { Color::TRANSPARENT })
+            .on_press(move |s: &mut State| s.settings_tab = tab)
+            .child(text(label).font(type_::LABEL).color(c(if active { INK } else { MUTED })))
+    };
+
+    let content = match s.settings_tab {
+        SettingsTab::General => general,
+        SettingsTab::Shortcuts => shortcuts,
+    };
+
+    let mut root = col()
+        .key("settings-root")
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .border(0.5, c(WINDOW_BORDER))
+        .fill(c(BG))
+        .child(
+            row()
+                .key("settings-header")
+                .window_drag()
+                .w_full()
+                .px(24.0)
+                .pt(20.0)
+                .pb(16.0)
+                .gap(12.0)
+                .center_y()
+                .child(text("⚙").font(tok::TextStyle::new(20.0, 400.0)).color(c(MUTED)))
+                .child(text("Settings").font(tok::TextStyle::new(20.0, 400.0)).color(c(INK)))
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("settings-caption-pill")
+                        .radius(15.0)
+                        .clip_rounded(15.0)
+                        .fill(c(CARD))
+                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| tx.minimize()))
+                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                            tx.toggle_maximized()
+                        }))
+                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                            tx.close_window()
+                        })),
+                ),
+        )
+        .child(
+            row()
+                .key("settings-tabs")
+                .w_full()
+                .px(24.0)
+                .pb(16.0)
+                .gap(8.0)
+                .child(tab_button("tab-general", "General", SettingsTab::General))
+                .child(tab_button("tab-shortcuts", "Shortcuts", SettingsTab::Shortcuts)),
+        )
+        .child(
+            el()
+                .key("settings-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .px(24.0)
+                        .pb(20.0)
+                        .child(content)
+                        .scroll(ScrollSpec::default())
+                        .shrink()
+                        .min_h(0.0),
+                ),
+        );
+    if !s.settings_notice.is_empty() {
+        root = root.child(
+            el()
+                .key("settings-notice-wrap")
+                .w_full()
+                .px(24.0)
+                .pb(16.0)
+                .child(text(s.settings_notice.clone()).font(small()).color(c(MUTED))),
+        );
+    }
+    root
+}
+
+// ---------------------------------------------------------------------------
+// Primary view
+// ---------------------------------------------------------------------------
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
     let maximized = cx.is_maximized();
@@ -594,6 +1587,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .py(14.0)
         .gap(6.0)
         .center_y()
+        .on_secondary_press(|s: &mut State, press, tx: &mut Tx| {
+            open_header_menu(s, press, tx);
+        })
         .child(
             row()
                 .key("search-pill")
@@ -611,15 +1607,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             el()
                 .key("settings-button")
                 .role("button")
-                .label("Settings (Phase 3)")
+                .label("Settings")
                 .size(30.0, 30.0)
                 .radius(15.0)
                 .fill(c(CARD))
                 .center()
                 .child(text("⚙").font(type_::BODY).color(c(MUTED)))
-                .on_press(|s: &mut State| {
-                    s.status = "Settings window lands in Phase 3 (shared window).".into();
-                }),
+                .on_press(|s: &mut State| s.open_settings()),
         )
         .child(
             row()
@@ -630,6 +1624,36 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(caption_button(ChromeIcon::Minimize, "Minimize", WindowAction::Minimize))
                 .child(caption_button(maximized_icon, "Maximize", WindowAction::ToggleMaximize))
                 .child(caption_button(ChromeIcon::Close, "Close", WindowAction::Close)),
+        );
+
+    let section_row = el()
+        .key("section-row-wrap")
+        .w_full()
+        .px(12.0)
+        .pb(12.0)
+        .child(
+            row()
+                .key("section-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text_input(&s.section_name, type_::BODY)
+                        .key("section-name")
+                        .label("Section name")
+                        .placeholder("Section name", c(MUTED))
+                        .color(c(INK))
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.section_name)
+                        .on_submit(|s: &mut State, _tx| s.add_section()),
+                )
+                .child(
+                    text_button("save-section", "Add", INK).on_press(|s: &mut State, _tx: &mut Tx| {
+                        s.add_section()
+                    }),
+                ),
         );
 
     let visible = s.visible();
@@ -678,7 +1702,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
-        .child(notes.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+        .child(if s.drawing_open {
+            sketch_panel(s)
+        } else {
+            notes.scroll(ScrollSpec::default()).shrink().min_h(0.0)
+        });
 
     // Composer: port of the GPUI card — circle marker + field, clear-draft
     // and pending attachments when dirty, File/Sketch/Save toolbar when open.
@@ -752,7 +1780,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(el().grow(1.0))
                 .child(
                     text_button("sketch", "Sketch", MUTED).on_press(|s: &mut State| {
-                        s.status = "Sketch panel lands in Phase 3.".into();
+                        s.drawing_open = true;
                     }),
                 )
                 .child(el().w(8.0))
@@ -796,13 +1824,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .focusable(true)
         .w_full()
         .h_full()
-        // Win11 default window corner (8 DIP); square when maximized.
         .radius(outer)
         .clip_rounded(outer)
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
-        .child(header)
-        .child(notes_viewport);
+        .child(header);
+    if s.section_open {
+        root = root.child(section_row);
+    }
+    root = root.child(notes_viewport);
     if !s.status.is_empty() {
         root = root.child(
             el()
@@ -835,6 +1865,7 @@ fn main() {
         families: ("Segoe UI", "Consolas"),
         poll: Some(poll_events),
         on_key: Some(on_key),
+        setup: Some(setup_cache),
         scenes: &[
             ("selected-first", |s: &mut State| {
                 if let Some(id) = s.store.data.notes.first().map(|n| n.id) {
@@ -855,15 +1886,36 @@ fn main() {
                     vec![],
                 );
             }),
+            ("sketch-open", |s: &mut State| {
+                s.drawing_open = true;
+                s.sketch.strokes.push(Stroke {
+                    points: vec![(0.08, 0.62), (0.32, 0.30), (0.55, 0.55), (0.88, 0.38)],
+                    color: 0x262b2e,
+                    tool: Tool::Pen,
+                });
+                s.sketch.strokes.push(Stroke {
+                    points: vec![(0.62, 0.18), (0.84, 0.72)],
+                    color: 0x007aff,
+                    tool: Tool::Box,
+                });
+            }),
         ],
         ..AppSpec::new("OpenCopper", (360.0, 640.0), init, view)
     };
-    App::new(spec)
-        // Custom titlebar with Rune's own caption controls OFF: we draw our
-        // own pill (above) and drive the real HWND through Native, while
-        // Windows keeps its invisible resize borders, Aero Snap and the
-        // Alt+Space window menu.
-        .titlebar(Titlebar::new(58.0).controls(false))
+    let sec_spec = SharedWindowSpec::new(
+        "settings",
+        "OpenCopper Settings",
+        (480.0, 620.0),
+        settings_view,
+    )
+    .min_size((380.0, 420.0))
+    .titlebar(Titlebar::new(66.0).controls(false))
+    .options(WindowOptions::default().transparent(true).min_size((380.0, 420.0)))
+    .keep_running()
+    .on_key_capture(settings_key_capture);
+    let mut app = App::new(spec);
+    let settings_handle = app.shared_window(sec_spec);
+    app.titlebar(Titlebar::new(58.0).controls(false))
         .window_options(
             WindowOptions::default()
                 .transparent(true)
@@ -893,6 +1945,11 @@ fn main() {
                 eprintln!("spike: no Win32 handle available (headless or non-Windows)");
             }
         })
+        .init(move || {
+            let mut s = init();
+            s.settings_window = Some(settings_handle.clone());
+            s
+        })
         .run();
 }
 
@@ -900,16 +1957,19 @@ fn main() {
 mod tests {
     use super::*;
 
-    fn test_state() -> State {
-        let dir = std::env::temp_dir().join(format!(
+    fn test_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
             "opencopper-rune-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
-        let mut store = Store::open(dir).unwrap();
+        ))
+    }
+
+    fn test_state() -> State {
+        let mut store = Store::open(test_dir()).unwrap();
         let _a = store.add("Alpha note".into(), String::new(), vec![]).unwrap();
         let b = store.add("Beta collect this".into(), String::new(), vec![]).unwrap();
         store
@@ -921,16 +1981,24 @@ mod tests {
         State {
             store,
             native: None,
+            cache: None,
+            settings_window: None,
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
             search: TextEdit::default(),
             composer: TextEdit::default(),
+            section_name: TextEdit::default(),
             composer_open: false,
+            section_open: false,
+            drawing_open: false,
             editing: None,
             pending: vec![],
             show_done: false,
             all: true,
+            sketch: Sketch::default(),
+            settings_tab: SettingsTab::General,
+            settings_notice: String::new(),
         }
     }
 
@@ -1018,5 +2086,63 @@ mod tests {
         assert!(s.selected.is_empty());
         // Nothing selected and no Native (headless): not consumed.
         assert!(!s.escape_ladder());
+    }
+
+    #[test]
+    fn escape_ladder_closes_panels_first() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.drawing_open = true;
+        assert!(s.escape_ladder());
+        assert!(!s.drawing_open);
+        assert!(s.selected.contains(&id), "selection survives panel close");
+    }
+
+    #[test]
+    fn delete_requires_confirmation() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.delete_selected(false);
+        assert_eq!(s.store.data.notes.len(), 2);
+        s.delete_selected(true);
+        assert_eq!(s.store.data.notes.len(), 1);
+        assert!(s.selected.is_empty());
+        assert_eq!(s.status, "Notes deleted.");
+    }
+
+    #[test]
+    fn move_and_mark_done_selected() {
+        let mut s = test_state();
+        let id = s.store.data.notes[0].id;
+        s.selected.insert(id);
+        s.mark_selected_done(true);
+        assert!(s.store.data.notes[0].done);
+        assert!(s.selected.is_empty());
+        s.selected.insert(id);
+        s.store.section("Archive".into()).unwrap();
+        let new_section = s.store.data.sections.last().unwrap().id;
+        s.move_selected(new_section);
+        assert_eq!(s.store.data.notes[0].section_id, new_section);
+        assert_eq!(s.status, "Notes moved.");
+    }
+
+    #[test]
+    fn sketch_png_contains_the_drawing() {
+        let mut sketch = Sketch::default();
+        sketch.color = 0xad653f;
+        sketch.down((0.1, 0.5));
+        sketch.moved((0.9, 0.5));
+        let png = sketch.png().unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (960, 640));
+        assert_ne!(
+            image.get_pixel(480, 319),
+            &image::Rgba([255, 255, 255, 255])
+        );
+        let (w, h, raw) = sketch.rgba();
+        assert_eq!((w, h), (960, 640));
+        assert_eq!(raw.len(), 960 * 640 * 4);
     }
 }

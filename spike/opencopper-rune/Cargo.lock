@@ -2153,6 +2153,7 @@ name = "opencopper-rune-spike"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "image",
  "opencopper",
  "rune",
  "rune-kit",
