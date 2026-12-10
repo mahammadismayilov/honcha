@@ -1,6 +1,6 @@
 [package]
 name = "opencopper"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 license = "MIT"
 description = "A native, local Windows prompt backlog and scratchpad"
@@ -9,7 +9,7 @@ description = "A native, local Windows prompt backlog and scratchpad"
 # Rune app in apps/opencopper anchors its own windows 0.62.2 copy for
 # wgpu-hal/gpu-allocator. See DECISIONS.md.
 [workspace]
-members = ["apps/opencopper"]
+members = ["apps/opencopper", "apps/installer"]
 default-members = ["apps/opencopper"]
 
 [dependencies]

@@ -23,5 +23,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: OpenCopper-windows-x64
-          path: dist/OpenCopper-windows-x64.zip
+          path: |
+            dist/OpenCopper-windows-x64.zip
+            dist/OpenCopper-Setup-*.exe
           if-no-files-found: error

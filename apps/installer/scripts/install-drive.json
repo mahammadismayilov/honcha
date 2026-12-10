@@ -1,0 +1,7 @@
+{"events": [
+  {"t": 0.15, "type": "tap", "key": "welcome-install"},
+  {"t": 0.35, "type": "tap", "key": "install-dir"},
+  {"t": 0.50, "type": "key", "name": "a", "cmd": true},
+  {"t": 0.65, "type": "type", "text": "C:\\Users\\Mehem\\AppData\\Local\\Temp\\oc-install-test", "every": 0.008},
+  {"t": 1.80, "type": "tap", "key": "options-install"}
+]}

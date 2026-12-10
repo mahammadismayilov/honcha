@@ -35,6 +35,13 @@ Copy-Item target\release\opencopper.exe dist\OpenCopper.exe
 Copy-Item README.md, LICENSE, THIRD_PARTY.md dist
 Copy-Item LICENSES dist -Recurse -Force
 Compress-Archive -Path dist\OpenCopper.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\OpenCopper-windows-x64.zip -Force
+# Custom installer: stage the app payload, then build the Rune setup binary.
+New-Item -ItemType Directory -Force apps\installer\payload | Out-Null
+Copy-Item target\release\opencopper.exe apps\installer\payload\OpenCopper.exe -Force
+cargo build --release --locked -p opencopper-installer
+if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
+$version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
+Copy-Item target\release\opencopper-setup.exe "dist\OpenCopper-Setup-$version.exe"
 & ./scripts/test-windows-package.ps1 -Archive dist\OpenCopper-windows-x64.zip
 Get-FileHash dist\OpenCopper-windows-x64.zip -Algorithm SHA256
 Write-Host 'Built dist\OpenCopper-windows-x64.zip. Extract the ZIP and run OpenCopper.exe.'
