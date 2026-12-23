@@ -88,6 +88,18 @@ impl Native {
         #[cfg(not(windows))]
         let _ = enabled;
     }
+    /// Registers or removes the per-user Run entry that launches this executable at login.
+    pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            windows_impl::set_autostart(enabled)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = enabled;
+            Ok(())
+        }
+    }
     #[cfg(windows)]
     pub fn window_action(handle: isize, action: WindowAction) -> anyhow::Result<()> {
         windows_impl::window_action(handle, action)
@@ -177,6 +189,10 @@ mod windows_impl {
                 Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
                 LibraryLoader::GetModuleHandleW,
                 Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
+                Registry::{
+                    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
+                    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+                },
                 Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
             },
             UI::{
@@ -1287,6 +1303,62 @@ mod windows_impl {
     }
     pub fn show() {
         panel::show(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
+    pub fn set_autostart(enabled: bool) -> Result<()> {
+        const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+        const VALUE: &str = "OpenCopper";
+        fn wide(s: &str) -> Vec<u16> {
+            s.encode_utf16().chain(Some(0)).collect()
+        }
+        unsafe {
+            let sub = wide(RUN_KEY);
+            let mut key = HKEY::default();
+            let rc = RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                windows::core::PCWSTR(sub.as_ptr()),
+                None,
+                windows::core::PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_WRITE,
+                None,
+                &mut key,
+                None,
+            );
+            ensure!(
+                rc == windows::Win32::Foundation::ERROR_SUCCESS,
+                "Could not open the Windows startup list"
+            );
+            let name = wide(VALUE);
+            let result = if enabled {
+                let exe = std::env::current_exe().context("Could not find OpenCopper.exe")?;
+                let command = format!("\"{}\"", exe.display());
+                let data = wide(&command);
+                let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
+                let rc = RegSetValueExW(
+                    key,
+                    windows::core::PCWSTR(name.as_ptr()),
+                    None,
+                    REG_SZ,
+                    Some(&bytes),
+                );
+                ensure!(
+                    rc == windows::Win32::Foundation::ERROR_SUCCESS,
+                    "Could not add OpenCopper to Windows startup"
+                );
+                Ok(())
+            } else {
+                let rc = RegDeleteValueW(key, windows::core::PCWSTR(name.as_ptr()));
+                if rc == windows::Win32::Foundation::ERROR_SUCCESS
+                    || rc == windows::Win32::Foundation::ERROR_FILE_NOT_FOUND
+                {
+                    Ok(())
+                } else {
+                    bail!("Could not remove OpenCopper from Windows startup");
+                }
+            };
+            let _ = RegCloseKey(key);
+            result
+        }
     }
     pub fn pin(enabled: bool) {
         let hwnd = HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _);

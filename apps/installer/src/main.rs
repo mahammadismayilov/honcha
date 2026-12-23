@@ -367,6 +367,7 @@ fn run_uninstall_steps(
 
     report(1, StepState::Active);
     delete_uninstall_key();
+    delete_autostart_value();
     report(1, StepState::Done);
 
     report(2, StepState::Active);
@@ -572,6 +573,29 @@ fn delete_uninstall_key() {
     unsafe {
         let sub = wide(UNINSTALL_SUBKEY);
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(sub.as_ptr()));
+    }
+}
+
+fn delete_autostart_value() {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_WRITE, RegCloseKey, RegDeleteValueW, RegOpenKeyExW,
+    };
+    use windows::core::PCWSTR;
+    unsafe {
+        let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(sub.as_ptr()),
+            None,
+            KEY_WRITE,
+            &mut key,
+        ) == windows::Win32::Foundation::ERROR_SUCCESS
+        {
+            let name = wide("OpenCopper");
+            let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
+            let _ = RegCloseKey(key);
+        }
     }
 }
 

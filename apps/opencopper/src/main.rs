@@ -71,6 +71,41 @@ fn glass_fill(mark: u32, radius: f32, frost: f32, veil: f32) -> El {
         .radius(radius)
 }
 
+/// Inner 1 pt highlight just inside the search pill's dark hairline.
+fn search_pill_highlight(w: f32, h: f32) -> Shape {
+    let inset = 1.5;
+    if w < 8.0 || h < 8.0 {
+        return Shape::new();
+    }
+    let iw = w - inset * 2.0;
+    let ih = h - inset * 2.0;
+    let r = (ih * 0.5).min(iw * 0.5);
+    let mut pts = Vec::new();
+    let n_line = 24;
+    let n_arc = 28;
+    let straight = (iw - 2.0 * r).max(0.0);
+    for i in 0..=n_line {
+        pts.push([inset + r + straight * (i as f32 / n_line as f32), inset]);
+    }
+    for i in 1..=n_arc {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n_arc as f32);
+        let (s, c) = a.sin_cos();
+        pts.push([w - inset - r + c * r, inset + r + s * r]);
+    }
+    for i in 1..=n_line {
+        pts.push([
+            w - inset - r - straight * (i as f32 / n_line as f32),
+            h - inset,
+        ]);
+    }
+    for i in 1..n_arc {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n_arc as f32);
+        let (s, c) = a.sin_cos();
+        pts.push([inset + r + c * r, inset + r + s * r]);
+    }
+    Shape::new().stroke_with(pts, true, 1.0, LineCap::Round, Color::WHITE.alpha(0.72))
+}
+
 /// Titlebar band: 14 pt padding + 30 pt controls.
 const HEADER_BAND: f32 = 58.0;
 /// Extra band when the section editor is open.
@@ -444,6 +479,7 @@ fn init() -> State {
         let native = Native::start();
         native.gestures(&store.data.settings);
         native.pin(store.data.settings.always_on_top);
+        let _ = Native::set_autostart(store.data.settings.start_with_windows);
         Some(native)
     };
     let sketch = load_sketch(&store.directory);
@@ -825,6 +861,27 @@ impl State {
             && let Some(native) = &self.native
         {
             native.pin(enabled);
+        }
+        self.report(result, "Preference saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn toggle_autostart(&mut self) {
+        let enabled = !self.store.data.settings.start_with_windows;
+        let result = self.store.change(|data| {
+            data.settings.start_with_windows = enabled;
+            Ok(())
+        });
+        if result.is_ok()
+            && let Err(error) = Native::set_autostart(enabled)
+        {
+            let _ = self.store.change(|data| {
+                data.settings.start_with_windows = !enabled;
+                Ok(())
+            });
+            self.report(Err(error), "Preference saved.");
+            self.settings_notice = self.status.clone();
+            return;
         }
         self.report(result, "Preference saved.");
         self.settings_notice = self.status.clone();
@@ -1750,13 +1807,22 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .gap(16.0)
         .child(settings_group(
             "Window",
-            vec![toggle_row(
-                "pin",
-                "Always on top",
-                "Keep your notes above other windows.",
-                settings.always_on_top,
-                |s: &mut State, _tx| s.toggle_pin(),
-            )],
+            vec![
+                toggle_row(
+                    "pin",
+                    "Always on top",
+                    "Keep your notes above other windows.",
+                    settings.always_on_top,
+                    |s: &mut State, _tx| s.toggle_pin(),
+                ),
+                toggle_row(
+                    "autostart",
+                    "Start with Windows",
+                    "Open OpenCopper when you sign in.",
+                    settings.start_with_windows,
+                    |s: &mut State, _tx| s.toggle_autostart(),
+                ),
+            ],
         ))
         .child(settings_group(
             "Capture shortcuts",
@@ -2179,7 +2245,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h(30.0)
                 .radius(15.0)
                 .clip_rounded(15.0)
-                .child(glass_fill(gfx::GLASS_SEARCH, 15.0, 0.08, 0.12))
+                .child(glass_fill(gfx::GLASS_SEARCH, 15.0, 0.02, 0.72))
                 .child(
                     row()
                         .w_full()
@@ -2201,6 +2267,37 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .child(text("⚙").font(type_::BODY).color(c(MUTED)))
                                 .on_press(|s: &mut State| s.open_settings()),
                         ),
+                )
+                .child(
+                    el().key("search-highlight")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .shape_with(|[w, h], _| search_pill_highlight(w, h))
+                        .mask_linear(
+                            std::f32::consts::PI,
+                            [(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)],
+                        )
+                        .inert(),
+                )
+                .child(
+                    el().key("search-outline")
+                        .absolute(0.0, 0.0)
+                        .w_full()
+                        .h_full()
+                        .radius(15.0)
+                        .border(1.0, c("#8b9298"))
+                        .mask_linear(
+                            std::f32::consts::FRAC_PI_2,
+                            [
+                                (0.0, 0.50),
+                                (0.25, 0.32),
+                                (0.50, 0.15),
+                                (0.75, 0.32),
+                                (1.0, 0.50),
+                            ],
+                        )
+                        .inert(),
                 ),
         );
     match &s.update {
@@ -2461,7 +2558,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // smooth 8 stays concentric-safe (no arc interference).
             .radius(WINDOW_RADIUS)
             .clip_rounded(WINDOW_RADIUS)
-            .child(glass_fill(gfx::GLASS_COMPOSER, WINDOW_RADIUS, 0.26, 0.70))
+            .child(glass_fill(gfx::GLASS_COMPOSER, WINDOW_RADIUS, 0.06, 0.28))
             .child(el().w_full().px(10.0).py(10.0).child(composer_col)),
     );
 

@@ -41,6 +41,8 @@ pub struct Settings {
     #[serde(default = "default_hold_limit")]
     pub shift_hold_limit_ms: u32,
     pub always_on_top: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
 }
 fn default_toggle_shift() -> bool {
     true
@@ -75,6 +77,7 @@ impl Default for Data {
                 shift_tap_interval_ms: 400,
                 shift_hold_limit_ms: 500,
                 always_on_top: false,
+                start_with_windows: false,
             },
         }
     }
@@ -365,6 +368,7 @@ mod tests {
             "right_shift_toggle",
             "shift_tap_interval_ms",
             "shift_hold_limit_ms",
+            "start_with_windows",
         ] {
             settings.remove(key);
         }
@@ -376,6 +380,7 @@ mod tests {
         let mut store = Store::open(dir.path().into()).unwrap();
         assert!(!store.data.settings.double_shift);
         assert!(store.data.settings.right_shift_toggle);
+        assert!(!store.data.settings.start_with_windows);
         assert_eq!(store.data.settings.shift_tap_interval_ms, 400);
         store
             .change(|d| {

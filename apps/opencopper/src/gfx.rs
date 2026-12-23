@@ -14,10 +14,11 @@ pub const GLASS_COMPOSER: u32 = 4;
 fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
     // Navigation glass stays clearer so notes read through it as they scroll.
     // The composer is text-heavy, so it uses the more frosted regular variant.
-    let (bevel, depth, shadow, rim, dispersion) = if mark == GLASS_COMPOSER {
-        (12.0, 16.0, 0.20, 1.35, 0.16)
+    let (bevel, depth, shadow, rim, dispersion, tint, tint_amount) = if mark == GLASS_COMPOSER {
+        (14.0, 18.0, 0.22, 1.70, 0.20, rgb(0xf6f7f8), 0.04)
     } else {
-        (15.0, 20.0, 0.26, 1.55, 0.22)
+        // macOS search pills read lighter than the chrome around them.
+        (16.0, 22.0, 0.10, 0.70, 0.26, rgb(0xffffff), 0.35)
     };
     Fx::lens(LensParams {
         frost: data[3],
@@ -25,11 +26,11 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
         bevel,
         depth,
         dispersion,
-        magnification: 1.055,
+        magnification: 1.07,
         shadow,
         rim,
-        tint: rgb(0xf6f7f8),
-        tint_amount: 0.10,
+        tint,
+        tint_amount,
         ..Default::default()
     })
     .on(shape)
