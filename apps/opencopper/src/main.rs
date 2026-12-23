@@ -2784,7 +2784,10 @@ mod tests {
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);
-        assert!(size > 50 * 1024 * 1024, "expected a >50MB asset, got {size} bytes");
+        assert!(
+            size > 50 * 1024 * 1024,
+            "expected a >50MB asset, got {size} bytes"
+        );
     }
 
     #[test]

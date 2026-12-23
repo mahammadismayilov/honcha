@@ -155,7 +155,9 @@ mod windows_impl {
     };
     use windows::{
         Win32::{
-            Foundation::{GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM},
+            Foundation::{
+                GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+            },
             Graphics::Gdi::{
                 BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreatePalette, DeleteEnhMetaFile,
                 DeleteMetaFile, DeleteObject, GetEnhMetaFileBits, GetMetaFileBitsEx, GetObjectW,
