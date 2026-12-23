@@ -159,9 +159,10 @@ mod windows_impl {
                 GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
             },
             Graphics::Gdi::{
-                BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreatePalette, DeleteEnhMetaFile,
-                DeleteMetaFile, DeleteObject, GetEnhMetaFileBits, GetMetaFileBitsEx, GetObjectW,
-                GetPaletteEntries, HENHMETAFILE, HGDIOBJ, HPALETTE, LOGPALETTE, PALETTEENTRY,
+                BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreateBitmap, CreatePalette,
+                DeleteEnhMetaFile, DeleteMetaFile, DeleteObject, GetBitmapBits, GetEnhMetaFileBits,
+                GetMetaFileBitsEx, GetObjectW, GetPaletteEntries, HBITMAP, HENHMETAFILE, HGDIOBJ,
+                HPALETTE, LOGPALETTE, PALETTEENTRY,
             },
             System::{
                 Com::{
@@ -170,13 +171,13 @@ mod windows_impl {
                 },
                 DataExchange::{
                     CloseClipboard, CountClipboardFormats, EmptyClipboard, EnumClipboardFormats,
-                    GetClipboardData, GetClipboardSequenceNumber, IsClipboardFormatAvailable,
-                    METAFILEPICT, OpenClipboard, SetClipboardData,
+                    GetClipboardData, GetClipboardSequenceNumber, METAFILEPICT, OpenClipboard,
+                    SetClipboardData,
                 },
                 Diagnostics::Debug::{SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SetErrorMode},
                 LibraryLoader::GetModuleHandleW,
                 Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
-                Threading::GetCurrentProcessId,
+                Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
             },
             UI::{
                 Accessibility::{
@@ -403,6 +404,93 @@ mod windows_impl {
         );
         Ok(())
     }
+    fn send_control_shift(key: u16) -> Result<()> {
+        let input: Vec<INPUT> = [
+            (VK_CONTROL.0, false),
+            (VK_SHIFT.0, false),
+            (key, false),
+            (key, true),
+            (VK_SHIFT.0, true),
+            (VK_CONTROL.0, true),
+        ]
+        .into_iter()
+        .map(|(vk, up)| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        })
+        .collect();
+        ensure!(
+            unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) } == 6,
+            "Windows blocked input. Use clipboard capture for administrator apps"
+        );
+        Ok(())
+    }
+    fn window_class(hwnd: HWND) -> String {
+        let mut buf = [0u16; 256];
+        let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..len.max(0) as usize])
+    }
+    fn is_terminal(hwnd: HWND) -> bool {
+        let class = window_class(hwnd);
+        class == "CASCADIA_HOSTING_WINDOW_CLASS"
+            || class == "ConsoleWindowClass"
+            || class == "PseudoConsoleWindow"
+            || class.contains("CASCADIA")
+            || class.contains("Console")
+    }
+    fn focused_in(source: HWND) -> HWND {
+        let thread = unsafe { GetWindowThreadProcessId(source, None) };
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() && !info.hwndFocus.0.is_null() {
+            info.hwndFocus
+        } else {
+            source
+        }
+    }
+    fn focus_source(source: HWND) {
+        let mut pid = 0;
+        let target = unsafe { GetWindowThreadProcessId(source, Some(&mut pid)) };
+        let self_thread = unsafe { GetCurrentThreadId() };
+        unsafe {
+            let _ = AttachThreadInput(self_thread, target, true);
+            let _ = ShowWindow(source, SW_SHOW);
+            let _ = BringWindowToTop(source);
+            let _ = SetForegroundWindow(source);
+            SwitchToThisWindow(source, true);
+            let _ = AttachThreadInput(self_thread, target, false);
+        }
+    }
+    fn wait_clipboard_change(before: u32) {
+        for _ in 0..35 {
+            thread::sleep(Duration::from_millis(25));
+            if unsafe { GetClipboardSequenceNumber() } != before {
+                break;
+            }
+        }
+    }
+    fn copy_selection(source: HWND) -> Result<()> {
+        let target = focused_in(source);
+        unsafe {
+            let _ = SendMessageW(target, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
+            if target != source {
+                let _ = SendMessageW(source, WM_COPY, Some(WPARAM(0)), Some(LPARAM(0)));
+            }
+        }
+        Ok(())
+    }
     fn clipboard_text() -> Result<String> {
         unsafe {
             OpenClipboard(None)?;
@@ -526,10 +614,21 @@ mod windows_impl {
                         .saturating_mul(bitmap.bmHeight.unsigned_abs() as usize)
                         .saturating_mul(4);
                     ensure!(bytes <= limit, "Clipboard bitmap is too large");
-                    (
-                        CopyImage(original, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION)?,
-                        bytes,
-                    )
+                    let mut bits = vec![0u8; bytes];
+                    ensure!(
+                        GetBitmapBits(HBITMAP(original.0), bytes as i32, bits.as_mut_ptr().cast())
+                            == bytes as i32,
+                        "Could not copy clipboard bitmap"
+                    );
+                    let copy = CreateBitmap(
+                        bitmap.bmWidth,
+                        bitmap.bmHeight,
+                        u32::from(bitmap.bmPlanes),
+                        u32::from(bitmap.bmBitsPixel),
+                        Some(bits.as_ptr().cast()),
+                    );
+                    ensure!(!copy.0.is_null(), "Could not back up clipboard bitmap");
+                    (HANDLE(copy.0), bytes)
                 }
                 9 => {
                     let palette = HPALETTE(original.0);
@@ -637,17 +736,6 @@ mod windows_impl {
                 format = unsafe { EnumClipboardFormats(format) };
                 if format == 0 {
                     break;
-                }
-                // Win32 synthesizes CF_BITMAP from CF_DIB/CF_DIBV5. Prefer
-                // these portable allocations over another process-owned GDI
-                // handle when they are available (Microsoft's recommendation).
-                if format == 2
-                    && unsafe {
-                        IsClipboardFormatAvailable(8).is_ok()
-                            || IsClipboardFormatAvailable(17).is_ok()
-                    }
-                {
-                    continue;
                 }
                 eprintln!("capture: backing up clipboard format {format}");
                 let original = unsafe { GetClipboardData(format)? };
@@ -767,14 +855,19 @@ mod windows_impl {
             pid == source_pid && pid != parent_pid && !own(source),
             "Select text in another app first"
         );
-        ensure!(
-            unsafe { GetForegroundWindow() } == source,
-            "The source app changed; capture again"
-        );
+        if unsafe { GetForegroundWindow() } != source {
+            focus_source(source);
+            thread::sleep(Duration::from_millis(40));
+        }
+        let foreground = unsafe { GetForegroundWindow() } == source;
         let mut title = [0u16; 512];
         let len = unsafe { GetWindowTextW(source, &mut title) };
         let title = String::from_utf16_lossy(&title[..len.max(0) as usize]);
         if !clipboard {
+            if !foreground {
+                eprintln!("capture: UI Automation unavailable");
+                return Ok(None);
+            }
             eprintln!("capture: UI Automation query");
             if let Ok(selection) = automation_selection() {
                 ensure!(!selection.password, "Password fields are not captured");
@@ -797,17 +890,26 @@ mod windows_impl {
             let mut previous = ClipboardSnapshot::take()?;
             eprintln!("capture: clipboard backup complete");
             let before = unsafe { GetClipboardSequenceNumber() };
-            ensure!(
-                unsafe { GetForegroundWindow() } == source,
-                "The source app changed; capture again"
-            );
-            eprintln!("capture: sending Ctrl+C");
-            send_control(0x43)?;
-            for _ in 0..35 {
-                thread::sleep(Duration::from_millis(25));
-                if unsafe { GetClipboardSequenceNumber() } != before {
-                    break;
+            eprintln!("capture: copying selection");
+            copy_selection(source)?;
+            wait_clipboard_change(before);
+            if unsafe { GetClipboardSequenceNumber() } == before {
+                if unsafe { GetForegroundWindow() } != source {
+                    focus_source(source);
+                    thread::sleep(Duration::from_millis(40));
                 }
+                ensure!(
+                    unsafe { GetForegroundWindow() } == source,
+                    "The source app changed; capture again"
+                );
+                if is_terminal(source) {
+                    eprintln!("capture: sending Ctrl+Shift+C");
+                    send_control_shift(0x43)?;
+                } else {
+                    eprintln!("capture: sending Ctrl+C");
+                    send_control(0x43)?;
+                }
+                wait_clipboard_change(before);
             }
             let after = unsafe { GetClipboardSequenceNumber() };
             ensure!(
