@@ -13,7 +13,9 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 if (-not $SkipTests) {
     # Workspace, not the default member only: lib tests and the interactive
     # windows-panel/windows-capture suites must run, not just the app binary's.
-    cargo test --workspace --locked
+    # Installer excluded: it has no tests, and its test binary would embed
+    # payload/OpenCopper.exe, which is only staged later in this script.
+    cargo test --workspace --exclude opencopper-installer --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 }
 cargo build --release --locked
