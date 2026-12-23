@@ -11,7 +11,9 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     Enter-VsDevShell -VsInstallPath $installation -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 }
 if (-not $SkipTests) {
-    cargo test --locked
+    # Workspace, not the default member only: lib tests and the interactive
+    # windows-panel/windows-capture suites must run, not just the app binary's.
+    cargo test --workspace --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 }
 cargo build --release --locked
