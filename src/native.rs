@@ -1363,7 +1363,10 @@ mod windows_impl {
                 1
             );
         }
+        // Injects real mouse input at a window: needs an interactive desktop.
+        // Run explicitly on one with `cargo test -- --ignored`.
         #[test]
+        #[ignore = "requires an interactive Windows desktop"]
         fn native_window_commands_minimize_restore_move_and_close() {
             unsafe {
                 let instance = GetModuleHandleW(None).unwrap();
