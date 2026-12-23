@@ -11,8 +11,9 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     Enter-VsDevShell -VsInstallPath $installation -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
 }
 if (-not $SkipTests) {
-    # Workspace, not the default member only: lib tests and the interactive
-    # windows-panel/windows-capture suites must run, not just the app binary's.
+    # Workspace, not the default member only, so lib and integration tests run
+    # too. The interactive windows-panel/windows-capture suites self-skip
+    # unless OPENCOPPER_INTERACTIVE_TESTS=1 (real desktop only; CI has none).
     # Installer excluded: it has no tests, and its test binary would embed
     # payload/OpenCopper.exe, which is only staged later in this script.
     cargo test --workspace --exclude opencopper-installer --locked

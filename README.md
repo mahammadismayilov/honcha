@@ -48,7 +48,7 @@ cargo clippy --all-targets --locked -- -D warnings
 cargo fmt --check
 ```
 
-On Windows, the `windows-panel` suite creates disposable Win32 windows and exercises minimize, maximize, restore, drag, and close commands. That regression check needs an interactive desktop. It never opens your notes.
+On Windows, the `windows-panel` suite creates disposable Win32 windows and exercises minimize, maximize, restore, drag, and close commands. That regression check needs an interactive desktop: set `OPENCOPPER_INTERACTIVE_TESTS=1` to run it and the capture suite, otherwise they skip (as they do in CI). The mouse-injection lib test is likewise `#[ignore]`d; run it with `cargo test -- --ignored` on a desktop. It never opens your notes.
 
 The storage/backup unit tests run headlessly in the workspace unit suite (`cargo test --workspace --lib --bins --locked`). The native sketch PNG test is part of the unit suite.
 
