@@ -7,7 +7,9 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--fixture") {
         fixture::source(&std::env::args().nth(2).unwrap());
     } else if std::env::var_os("OPENCOPPER_INTERACTIVE_TESTS").is_none() {
-        println!("SKIP: set OPENCOPPER_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run.");
+        println!(
+            "SKIP: set OPENCOPPER_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run."
+        );
     } else {
         fixture::check();
     }
