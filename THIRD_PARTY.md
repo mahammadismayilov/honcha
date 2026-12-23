@@ -4,7 +4,7 @@ OpenCopper's UI and native integration are an independent Rust implementation. N
 
 Core dependencies:
 
-- Rune and rune-kit — Anomaly (the OpenCode team), MIT. Native GPU-rendered UI framework, pinned by git revision in Cargo.toml (see `LICENSES/Rune-MIT.txt`). Five patched forks are pinned at the same revision in the workspace-root `[patch.crates-io]`: winit (Apache-2.0), wgpu-hal (MIT or Apache-2.0), naga (MIT or Apache-2.0), parley_engine (Apache-2.0 or MIT), sctk-adwaita (MIT).
+- Rune, rune-kit, and rune-fx — Anomaly (the OpenCode team), MIT. Native GPU-rendered UI framework, pinned by git revision in Cargo.toml (see `LICENSES/Rune-MIT.txt`). Five patched forks are pinned at the same revision in the workspace-root `[patch.crates-io]`: winit (Apache-2.0), wgpu-hal (MIT or Apache-2.0), naga (MIT or Apache-2.0), parley_engine (Apache-2.0 or MIT), sctk-adwaita (MIT).
 - windows-rs — Microsoft and contributors, MIT / Apache-2.0.
 - image, serde, serde_json, directories, uuid, tempfile, anyhow — their respective contributors, MIT and/or Apache-2.0.
 - fs2 — MIT / Apache-2.0.

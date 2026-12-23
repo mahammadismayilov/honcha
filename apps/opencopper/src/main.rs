@@ -13,6 +13,9 @@
 //!   toggles, backup export/import, open data folder.
 //! - Motion gated on `Native::animations_enabled()` (Windows client-area
 //!   animations setting), 180ms ease-out curves.
+//! - Liquid-glass lens on the floating search bar and composer. Notes scroll
+//!   under that chrome so the lens has something to bend. Window buttons stay
+//!   plain.
 //!
 //! Data dir: $OPENCOPPER_DATA_DIR if set, else the per-user local data dir
 //! via `directories::ProjectDirs` (same location the GPUI app used).
@@ -30,11 +33,13 @@ use rune::tok::{self, type_};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El,
     FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods,
-    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollSpec, Shape, SharedWindowSpec,
-    TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle, WindowOptions, auto_grow, canvas, col,
-    el, row, text, text_input,
+    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec, Shape,
+    SharedWindowSpec, TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle, WindowOptions,
+    auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
+
+mod gfx;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
@@ -50,6 +55,34 @@ const ACCENT: &str = "#007aff";
 
 fn c(s: &str) -> Color {
     rune::color::hex(s).expect("static hex colour")
+}
+
+/// Liquid-glass fill for a floating chrome surface. `frost` 0 is clear lensing;
+/// higher values frost the notes behind the glass so labels stay readable.
+fn glass_fill(mark: u32, radius: f32, frost: f32, veil: f32) -> El {
+    rune::effect(mark)
+        .effect_data([veil, 0.0, 0.0, frost])
+        .effect_backdrop(true)
+        .effect_bleed(12.0)
+        .effect_fallback(c(CARD))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(radius)
+}
+
+/// Titlebar band: 14 pt padding + 30 pt controls.
+const HEADER_BAND: f32 = 58.0;
+/// Extra band when the section editor is open.
+const SECTION_BAND: f32 = 48.0;
+
+fn chrome_insets(s: &State) -> (f32, f32) {
+    let top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
+    let mut bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
+    if !s.status.is_empty() {
+        bottom += 44.0;
+    }
+    (top, bottom)
 }
 
 /// Win11 default window corner radius; the window goes square when maximized.
@@ -2125,16 +2158,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.selected.clear();
         });
 
-    // Header: search pill + settings gear + caption pill. The row is the
-    // titlebar band: `.window_drag()` moves the window (and double-click
-    // maximizes) while interactive children keep their presses.
+    // Header: one floating glass search bar, then plain window buttons. The
+    // row is the titlebar band: `.window_drag()` moves the window (and
+    // double-click maximizes) while interactive children keep their presses.
     let mut header = row()
         .key("header")
         .window_drag()
         .w_full()
         .px(14.0)
         .py(14.0)
-        .gap(6.0)
+        .gap(8.0)
         .center_y()
         .on_secondary_press(|s: &mut State, press, tx: &mut Tx| {
             open_header_menu(s, press, tx);
@@ -2145,23 +2178,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .h(30.0)
                 .radius(15.0)
-                .fill(c(CARD))
-                .px(10.0)
-                .gap(7.0)
-                .center_y()
-                .child(chrome_icon(ChromeIcon::Search))
-                .child(search_field),
-        )
-        .child(
-            el().key("settings-button")
-                .role("button")
-                .label("Settings")
-                .size(30.0, 30.0)
-                .radius(15.0)
-                .fill(c(CARD))
-                .center()
-                .child(text("⚙").font(type_::BODY).color(c(MUTED)))
-                .on_press(|s: &mut State| s.open_settings()),
+                .clip_rounded(15.0)
+                .child(glass_fill(gfx::GLASS_SEARCH, 15.0, 0.08, 0.12))
+                .child(
+                    row()
+                        .w_full()
+                        .h_full()
+                        .pl(10.0)
+                        .pr(3.0)
+                        .gap(7.0)
+                        .center_y()
+                        .child(chrome_icon(ChromeIcon::Search))
+                        .child(search_field)
+                        .child(
+                            el().key("settings-button")
+                                .role("button")
+                                .label("Settings")
+                                .size(24.0, 24.0)
+                                .radius(12.0)
+                                .center()
+                                .hover_fill(c("#d5dade"))
+                                .child(text("⚙").font(type_::BODY).color(c(MUTED)))
+                                .on_press(|s: &mut State| s.open_settings()),
+                        ),
+                ),
         );
     match &s.update {
         UpdateState::Available { version, .. } => {
@@ -2200,9 +2240,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     header = header.child(
         row()
             .key("caption-pill")
-            .radius(15.0)
-            .clip_rounded(15.0)
-            .fill(c(CARD))
             .child(caption_button(
                 ChromeIcon::Minimize,
                 "Minimize",
@@ -2250,7 +2287,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         );
 
     let visible = s.visible();
-    let mut notes = col().key("notes").w_full().gap(9.0).px(14.0).pb(14.0);
+    let (top_inset, bottom_inset) = chrome_insets(s);
+    let mut notes = col()
+        .key("notes")
+        .w_full()
+        .gap(9.0)
+        .px(14.0)
+        .pt(top_inset)
+        .pb(bottom_inset);
     for section in &s.store.data.sections {
         let section_id = section.id;
         notes = notes.child(
@@ -2296,10 +2340,26 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .grow(1.0)
         .min_h(0.0)
         .w_full()
+        .h_full()
+        .clip_rounded(0.0)
         .child(if s.drawing_open {
-            sketch_panel(s, cx.is_full_screen(), false, s.animations)
+            el().w_full()
+                .h_full()
+                .pt(top_inset)
+                .pb(bottom_inset)
+                .child(sketch_panel(s, cx.is_full_screen(), false, s.animations))
         } else {
-            notes.scroll(ScrollSpec::default()).shrink().min_h(0.0)
+            notes
+                .scroll(ScrollSpec::default())
+                .scroll_fade(
+                    ScrollFade::strength(22.0)
+                        .blur(2.0)
+                        .with_end(ScrollFade::strength(26.0).blur(2.0)),
+                )
+                .shrink()
+                .min_h(0.0)
+                .h_full()
+                .clip_rounded(0.0)
         });
 
     // Composer: port of the GPUI card — circle marker + field, clear-draft
@@ -2400,10 +2460,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // window corners — beyond the 8pt outer arc's sweep — so a
             // smooth 8 stays concentric-safe (no arc interference).
             .radius(WINDOW_RADIUS)
-            .fill(c(CARD))
-            .px(10.0)
-            .py(10.0)
-            .child(composer_col),
+            .clip_rounded(WINDOW_RADIUS)
+            .child(glass_fill(gfx::GLASS_COMPOSER, WINDOW_RADIUS, 0.26, 0.70))
+            .child(el().w_full().px(10.0).py(10.0).child(composer_col)),
     );
 
     let mut root = col()
@@ -2415,24 +2474,30 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(outer)
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
-        .child(header);
+        .child(notes_viewport);
+    root = root.child(header.pin(Some(0.0), Some(0.0), Some(0.0), None));
     if s.section_open {
-        root = root.child(section_row);
+        root = root.child(section_row.pin(Some(0.0), Some(HEADER_BAND), Some(0.0), None));
     }
-    root = root.child(notes_viewport);
     if !s.status.is_empty() {
+        let status_bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
         root = root.child(
-            el().key("status-wrap").w_full().px(12.0).pb(8.0).child(
-                el().w_full()
-                    .radius(8.0)
-                    .fill(c("#dce2e6"))
-                    .px(12.0)
-                    .py(8.0)
-                    .child(text(s.status.clone()).font(small()).color(c(INK))),
-            ),
+            el().key("status-wrap")
+                .w_full()
+                .px(12.0)
+                .pb(8.0)
+                .pin(Some(0.0), None, Some(0.0), Some(status_bottom))
+                .child(
+                    el().w_full()
+                        .radius(8.0)
+                        .fill(c("#dce2e6"))
+                        .px(12.0)
+                        .py(8.0)
+                        .child(text(s.status.clone()).font(small()).color(c(INK))),
+                ),
         );
     }
-    root.child(composer)
+    root.child(composer.pin(Some(0.0), None, Some(0.0), Some(0.0)))
 }
 
 fn main() {
@@ -2542,6 +2607,7 @@ fn main() {
     let app_handle = app.handle();
     let ready_handle = app_handle.clone();
     app.titlebar(Titlebar::new(58.0).controls(false))
+        .compositor(gfx::Gfx::default())
         .window_options(
             WindowOptions::default()
                 .transparent(true)

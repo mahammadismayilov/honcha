@@ -2234,6 +2234,7 @@ dependencies = [
  "image",
  "opencopper",
  "rune",
+ "rune-fx",
  "rune-kit",
  "serde",
  "serde_json",
@@ -2983,6 +2984,17 @@ dependencies = [
  "serde_json",
  "unicode-segmentation",
  "zeroize",
+]
+
+[[package]]
+name = "rune-fx"
+version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=e681c9bdcabc960e3ccd29338b5afae8958d259e#e681c9bdcabc960e3ccd29338b5afae8958d259e"
+dependencies = [
+ "bytemuck",
+ "rune-motion",
+ "rune-staging",
+ "wgpu",
 ]
 
 [[package]]
