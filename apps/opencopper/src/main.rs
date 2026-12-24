@@ -33,9 +33,9 @@ use rune::tok::{self, type_};
 use rune::{
     App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El,
     FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods,
-    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec, Shape,
-    SharedWindowSpec, TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle, WindowOptions,
-    auto_grow, canvas, col, el, row, text, text_input,
+    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec, Shadow,
+    Shape, SharedWindowSpec, TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle,
+    WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 
@@ -52,6 +52,11 @@ const MUTED: &str = "#858d93";
 const LINE: &str = "#d4d9dd";
 const WINDOW_BORDER: &str = "#b5bbc1";
 const ACCENT: &str = "#007aff";
+/// Secondary text over the light glass Settings pane; darker than MUTED so
+/// descriptions stay readable on translucent gray.
+const GLASS_MUTED: &str = "#4d555c";
+/// Group headings and key labels on the light glass pane.
+const GLASS_LABEL: &str = "#394148";
 
 fn c(s: &str) -> Color {
     rune::color::hex(s).expect("static hex colour")
@@ -826,7 +831,9 @@ impl State {
 
     fn open_settings(&mut self) {
         match &self.settings_window {
-            Some(handle) => handle.open(),
+            Some(handle) => {
+                handle.open();
+            }
             None => self.status = "Settings unavailable.".into(),
         }
     }
@@ -1468,7 +1475,10 @@ enum ChromeIcon {
 /// Vector chrome icons matching the GPUI app's canvas-drawn icons:
 /// 1.2pt strokes in a 14pt box, MUTED.
 fn chrome_icon(icon: ChromeIcon) -> El {
-    let stroke = c(MUTED);
+    chrome_icon_colored(icon, c(MUTED))
+}
+
+fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
     let shape = match icon {
         ChromeIcon::Minimize => {
             Shape::new().line([3.0, 7.0], [11.0, 7.0], 1.2, LineCap::Butt, stroke)
@@ -1539,6 +1549,22 @@ fn caption_button_tx(
         .hover_fill(c("#d5dade"))
         .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
         .child(chrome_icon(icon))
+}
+
+fn glass_caption_button(
+    icon: ChromeIcon,
+    label: &'static str,
+    handler: impl Fn(&mut Tx) + 'static,
+) -> El {
+    el().key(label)
+        .role("button")
+        .label(label)
+        .size(30.0, 30.0)
+        .center()
+        .radius(15.0)
+        .hover_fill(c("#ffffff").alpha(0.42))
+        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
+        .child(chrome_icon_colored(icon, c("#3a4248")))
 }
 
 fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
@@ -1986,20 +2012,79 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
 // Settings window (shared state with the primary window)
 // ---------------------------------------------------------------------------
 
+/// One row inside a glass group. Rows carry no fill of their own, so the
+/// blurred desktop bleeds through the whole group.
+fn glass_row() -> El {
+    row().w_full().px(16.0).py(11.0)
+}
+
+/// Translucent keycap / button matching the glass group material.
+fn glass_button(key: &'static str, label: &'static str) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .radius(8.0)
+        .px(10.0)
+        .py(5.0)
+        .fill(c("#ffffff").alpha(0.34))
+        .border(0.5, c("#ffffff").alpha(0.48))
+        .hover_fill(c("#ffffff").alpha(0.55))
+        .box_shadow(Shadow {
+            y: 0.5,
+            blur: 1.5,
+            color: c("#000000").alpha(0.07),
+            ..Shadow::default()
+        })
+        .child(text(label).font(type_::LABEL).color(c(INK)))
+}
+
+/// A small translucent keycap (shortcut and chord labels).
+fn glass_keycap(label: &str, fg: Color) -> El {
+    el().radius(7.0)
+        .px(9.0)
+        .py(4.0)
+        .fill(c("#ffffff").alpha(0.32))
+        .border(0.5, c("#ffffff").alpha(0.46))
+        .child(text(label.to_string()).font(small()).color(fg))
+}
+
+/// macOS-style inset group: a soft translucent panel with hairline dividers.
 fn settings_group(title: &str, rows: Vec<El>) -> El {
-    let mut g = col()
+    let mut body = col()
+        .w_full()
+        .radius(18.0)
+        .clip_rounded(18.0)
+        .fill(c("#000000").alpha(0.045))
+        .gradient(c("#ffffff").alpha(0.10), c("#000000").alpha(0.015))
+        .border(0.5, c("#ffffff").alpha(0.42))
+        .box_shadow(Shadow {
+            y: 1.0,
+            blur: 2.0,
+            color: c("#000000").alpha(0.06),
+            ..Shadow::default()
+        });
+    for (index, row_el) in rows.into_iter().enumerate() {
+        if index > 0 {
+            body = body.child(
+                row()
+                    .w_full()
+                    .px(16.0)
+                    .child(el().grow(1.0).h(0.5).fill(c("#000000").alpha(0.11))),
+            );
+        }
+        body = body.child(row_el);
+    }
+    col()
         .key(format!("group-{title}"))
         .w_full()
-        .radius(WINDOW_RADIUS)
-        .fill(c(CARD))
-        .px(16.0)
-        .py(12.0)
-        .gap(4.0)
-        .child(text(title).font(small()).color(c(MUTED)));
-    for row_el in rows {
-        g = g.child(row_el);
-    }
-    g
+        .gap(7.0)
+        .child(
+            text(title)
+                .font(tok::TextStyle::new(12.0, 600.0))
+                .color(c(GLASS_LABEL))
+                .px(4.0),
+        )
+        .child(body)
 }
 
 fn toggle_row(
@@ -2009,24 +2094,50 @@ fn toggle_row(
     enabled: bool,
     handler: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
-    let knob = el().size(14.0, 14.0).radius(7.0).fill(Color::WHITE);
+    let knob = el()
+        .size(17.0, 17.0)
+        .radius(8.5)
+        .fill(Color::WHITE)
+        .box_shadow(Shadow {
+            y: 0.5,
+            blur: 1.5,
+            color: c("#000000").alpha(0.22),
+            ..Shadow::default()
+        });
     let track = row()
         .key("track")
-        .w(34.0)
-        .h(20.0)
-        .radius(10.0)
-        .fill(if enabled { c(ACCENT) } else { c("#c5cbd0") })
-        .px(3.0)
+        .w(38.0)
+        .h(22.0)
+        .radius(11.0)
+        .fill(if enabled {
+            c(ACCENT)
+        } else {
+            c("#787880").alpha(0.26)
+        })
+        .border(
+            0.5,
+            if enabled {
+                c("#ffffff").alpha(0.18)
+            } else {
+                c("#ffffff").alpha(0.46)
+            },
+        )
+        .box_shadow(Shadow {
+            y: 0.5,
+            blur: 1.5,
+            inset: true,
+            color: c("#000000").alpha(0.10),
+            ..Shadow::default()
+        })
+        .px(2.5)
         .center_y()
         .child(if enabled {
             row().w_full().child(el().grow(1.0)).child(knob)
         } else {
             row().w_full().child(knob)
         });
-    row()
+    glass_row()
         .key(key)
-        .w_full()
-        .py(12.0)
         .gap(16.0)
         .center_y()
         .child(
@@ -2035,14 +2146,14 @@ fn toggle_row(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).color(c(MUTED))),
+                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
         )
         .child(
             el().key(format!("{key}-switch"))
                 .role("button")
                 .label(label)
-                .hover_fill(c("#d5dade"))
-                .radius(10.0)
+                .hover_fill(c("#ffffff").alpha(0.22))
+                .radius(12.0)
                 .on_press(handler)
                 .child(track),
         )
@@ -2059,18 +2170,23 @@ fn timing_row(
         el().key(format!("{key}-{suffix}"))
             .role("button")
             .label(label)
-            .radius(6.0)
-            .fill(c(BG))
-            .px(8.0)
-            .py(4.0)
-            .hover_fill(c("#dce1e5"))
+            .size(30.0, 28.0)
+            .center()
+            .radius(8.0)
+            .fill(c("#ffffff").alpha(0.32))
+            .border(0.5, c("#ffffff").alpha(0.46))
+            .hover_fill(c("#ffffff").alpha(0.55))
+            .box_shadow(Shadow {
+                y: 0.5,
+                blur: 1.5,
+                color: c("#000000").alpha(0.07),
+                ..Shadow::default()
+            })
             .on_press(move |s: &mut State, _tx: &mut Tx| s.adjust_timing(interval, delta))
             .child(text(glyph).font(type_::LABEL).color(c(INK)))
     };
-    row()
+    glass_row()
         .key(key)
-        .w_full()
-        .py(12.0)
         .gap(16.0)
         .center_y()
         .child(
@@ -2079,14 +2195,15 @@ fn timing_row(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).color(c(MUTED))),
+                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
         )
         .child(step_button("minus", "-", -50))
         .child(
-            el().key(format!("{key}-value"))
-                .min_w(64.0)
-                .center()
-                .child(text(format!("{value} ms")).font(small()).color(c(MUTED))),
+            el().key(format!("{key}-value")).min_w(60.0).center().child(
+                text(format!("{value} ms"))
+                    .font(small())
+                    .color(c(GLASS_MUTED)),
+            ),
         )
         .child(step_button("plus", "+", 50))
 }
@@ -2099,10 +2216,8 @@ fn chord_row(
     recording: bool,
     target: ChordTarget,
 ) -> El {
-    row()
+    glass_row()
         .key(key)
-        .w_full()
-        .py(12.0)
         .gap(16.0)
         .center_y()
         .child(
@@ -2111,17 +2226,35 @@ fn chord_row(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).color(c(MUTED))),
+                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
         )
         .child(
             el().key(format!("{key}-chord"))
                 .role("button")
                 .label(label)
-                .radius(6.0)
-                .fill(if recording { c("#dce9f7") } else { c(BG) })
-                .px(8.0)
-                .py(4.0)
-                .hover_fill(c("#dce1e5"))
+                .radius(8.0)
+                .fill(if recording {
+                    c(ACCENT).alpha(0.20)
+                } else {
+                    c("#ffffff").alpha(0.34)
+                })
+                .border(
+                    0.5,
+                    if recording {
+                        c(ACCENT).alpha(0.60)
+                    } else {
+                        c("#ffffff").alpha(0.48)
+                    },
+                )
+                .px(10.0)
+                .py(5.0)
+                .hover_fill(c("#ffffff").alpha(0.55))
+                .box_shadow(Shadow {
+                    y: 0.5,
+                    blur: 1.5,
+                    color: c("#000000").alpha(0.07),
+                    ..Shadow::default()
+                })
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
                     s.recording_chord = if s.recording_chord == Some(target) {
                         None
@@ -2136,7 +2269,7 @@ fn chord_row(
                         current
                     })
                     .font(small())
-                    .color(c(MUTED)),
+                    .color(c(INK)),
                 ),
         )
 }
@@ -2150,11 +2283,13 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         ChromeIcon::Maximize
     };
     let settings = &s.store.data.settings;
+    let glass_ink = c(INK);
+    let glass_muted = c(GLASS_MUTED);
 
     let general = col()
         .key("settings-general")
         .w_full()
-        .gap(16.0)
+        .gap(20.0)
         .child(settings_group(
             "Window",
             vec![
@@ -2212,25 +2347,32 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             vec![
                 el()
                     .key("backup-note")
-                    .pb(8.0)
+                    .w_full()
+                    .px(16.0)
+                    .pt(12.0)
+                    .pb(4.0)
                     .child(
                         text("Notes stay on this device. Backups include attachments.")
                             .font(small())
-                            .color(c(MUTED)),
+                            .color(c(GLASS_MUTED)),
                     ),
                 row()
                     .key("backup-actions")
-                    .gap(8.0)
+                    .w_full()
+                    .px(16.0)
+                    .py(12.0)
+                    .gap(6.0)
                     .child(
                         el()
                             .key("export")
                             .role("button")
                             .label("Export backup")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
-                            .fill(c(BG))
-                            .hover_fill(c("#dce1e5"))
+                            .radius(8.0)
+                            .px(9.0)
+                            .py(5.0)
+                            .fill(c("#ffffff").alpha(0.32))
+                            .border(0.5, c("#ffffff").alpha(0.46))
+                            .hover_fill(c("#ffffff").alpha(0.55))
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
                                     title: "Export OpenCopper backup".into(),
@@ -2254,11 +2396,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("import")
                             .role("button")
                             .label("Restore backup")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
-                            .fill(c(BG))
-                            .hover_fill(c("#dce1e5"))
+                            .radius(8.0)
+                            .px(9.0)
+                            .py(5.0)
+                            .fill(c("#ffffff").alpha(0.32))
+                            .border(0.5, c("#ffffff").alpha(0.46))
+                            .hover_fill(c("#ffffff").alpha(0.55))
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
                                     title: "Restore OpenCopper backup".into(),
@@ -2299,11 +2442,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("data-folder")
                             .role("button")
                             .label("Open data folder")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
-                            .fill(c(BG))
-                            .hover_fill(c("#dce1e5"))
+                            .radius(8.0)
+                            .px(9.0)
+                            .py(5.0)
+                            .fill(c("#ffffff").alpha(0.32))
+                            .border(0.5, c("#ffffff").alpha(0.46))
+                            .hover_fill(c("#ffffff").alpha(0.55))
                             .on_press(|s: &mut State, tx: &mut Tx| {
                                 let dir = s.store.directory.clone();
                                 if let Err(e) = tx.open_path(dir) {
@@ -2325,9 +2469,9 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("settings-update-install")
                             .role("button")
                             .label("Download and install")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
+                            .radius(8.0)
+                            .px(10.0)
+                            .py(5.0)
                             .fill(c(ACCENT))
                             .hover_fill(c("#0066d6"))
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_download())
@@ -2341,17 +2485,17 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         "Downloading the latest release…".to_string(),
                         el()
                             .key("settings-update-busy")
-                            .px(8.0)
-                            .py(4.0)
-                            .child(text("Updating…").font(type_::LABEL).color(c(MUTED))),
+                            .px(10.0)
+                            .py(5.0)
+                            .child(text("Updating…").font(type_::LABEL).color(c(GLASS_MUTED))),
                     ),
                     UpdateState::Checking => (
                         "Checking GitHub…".to_string(),
                         el()
                             .key("settings-update-busy")
-                            .px(8.0)
-                            .py(4.0)
-                            .child(text("Checking…").font(type_::LABEL).color(c(MUTED))),
+                            .px(10.0)
+                            .py(5.0)
+                            .child(text("Checking…").font(type_::LABEL).color(c(GLASS_MUTED))),
                     ),
                     UpdateState::Failed(e) => (
                         e.clone(),
@@ -2359,11 +2503,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("settings-update-check")
                             .role("button")
                             .label("Check for updates")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
-                            .fill(c(BG))
-                            .hover_fill(c("#dce1e5"))
+                            .radius(8.0)
+                            .px(10.0)
+                            .py(5.0)
+                            .fill(c("#ffffff").alpha(0.32))
+                            .border(0.5, c("#ffffff").alpha(0.46))
+                            .hover_fill(c("#ffffff").alpha(0.55))
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
                             .child(text("Try again").font(type_::LABEL).color(c(INK))),
                     ),
@@ -2373,11 +2518,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .key("settings-update-check")
                             .role("button")
                             .label("Check for updates")
-                            .radius(6.0)
-                            .px(8.0)
-                            .py(4.0)
-                            .fill(c(BG))
-                            .hover_fill(c("#dce1e5"))
+                            .radius(8.0)
+                            .px(10.0)
+                            .py(5.0)
+                            .fill(c("#ffffff").alpha(0.32))
+                            .border(0.5, c("#ffffff").alpha(0.46))
+                            .hover_fill(c("#ffffff").alpha(0.55))
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
                             .child(
                                 text("Check for updates")
@@ -2389,7 +2535,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 row()
                     .key("update-row")
                     .w_full()
-                    .py(12.0)
+                    .px(16.0)
+                    .py(11.0)
                     .gap(16.0)
                     .center_y()
                     .child(
@@ -2398,12 +2545,17 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .min_w(0.0)
                             .gap(2.0)
                             .child(text("Software updates").font(type_::BODY).color(c(INK)))
-                            .child(text(desc).font(small()).color(c(MUTED))),
+                            .child(text(desc).font(small()).color(c(GLASS_MUTED))),
                     )
                     .child(button)
             }],
         ))
-        .child(text("Changes are saved automatically. No account or telemetry.").font(small()).color(c(MUTED)));
+        .child(
+            text("Changes are saved automatically. No account or telemetry.")
+                .font(small())
+                .color(glass_muted)
+                .px(4.0),
+        );
 
     let spaced = |label: &str| label.replace('+', " + ");
     let mut shortcut_rows: Vec<El> = vec![
@@ -2434,10 +2586,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         ("Dismiss / hide notes", "Esc"),
     ] {
         shortcut_rows.push(
-            row()
+            glass_row()
                 .key(format!("shortcut-{label}"))
-                .w_full()
-                .py(12.0)
                 .gap(12.0)
                 .center_y()
                 .child(
@@ -2445,20 +2595,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .min_w(0.0)
                         .child(text(label).font(type_::BODY).color(c(INK))),
                 )
-                .child(
-                    el().radius(6.0)
-                        .fill(c(BG))
-                        .px(8.0)
-                        .py(4.0)
-                        .child(text(keys).font(small()).color(c(MUTED))),
-                ),
+                .child(glass_keycap(keys, c(GLASS_MUTED))),
         );
     }
     shortcut_rows.push(
-        row()
+        glass_row()
             .key("shortcut-reset-row")
-            .w_full()
-            .py(12.0)
             .gap(12.0)
             .center_y()
             .child(
@@ -2469,19 +2611,20 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
             )
             .child(
-                text_button("reset-shortcuts", "Reset", INK)
+                glass_button("reset-shortcuts", "Reset")
                     .on_press(|s: &mut State, _tx: &mut Tx| s.reset_chords()),
             ),
     );
     let shortcuts = col()
         .key("settings-shortcuts")
         .w_full()
-        .gap(16.0)
+        .gap(20.0)
         .child(settings_group("Keyboard shortcuts", shortcut_rows))
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
                 .font(small())
-                .color(c(MUTED)),
+                .color(c(GLASS_MUTED))
+                .px(4.0),
         );
 
     let tab_button = |key: &'static str, label: &'static str, tab: SettingsTab| {
@@ -2489,15 +2632,34 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         el().key(key)
             .role("button")
             .label(label)
-            .radius(6.0)
-            .px(12.0)
-            .py(8.0)
-            .fill(if active { c(CARD) } else { Color::TRANSPARENT })
+            .radius(8.0)
+            .px(14.0)
+            .py(6.0)
+            .fill(if active {
+                c("#ffffff").alpha(0.58)
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                0.5,
+                if active {
+                    c("#ffffff").alpha(0.66)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(c("#ffffff").alpha(0.20))
+            .box_shadow(Shadow {
+                y: 0.5,
+                blur: 1.5,
+                color: c("#000000").alpha(if active { 0.10 } else { 0.0 }),
+                ..Shadow::default()
+            })
             .on_press(move |s: &mut State| s.settings_tab = tab)
             .child(
                 text(label)
                     .font(type_::LABEL)
-                    .color(c(if active { INK } else { MUTED })),
+                    .color(if active { c(INK) } else { glass_muted }),
             )
     };
 
@@ -2506,33 +2668,37 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         SettingsTab::Shortcuts => shortcuts,
     };
 
+    // Self-contained light-glass sheet: Rune's lens only bends pixels drawn
+    // inside the frame, and DWM Acrylic depends on Windows Transparency
+    // effects while reading muddy over dark windows. A warm-to-cool gradient
+    // with a white rim keeps the same clean light glass on every desktop.
     let mut root = col()
         .key("settings-root")
         .w_full()
         .h_full()
         .radius(outer)
         .clip_rounded(outer)
-        .border(0.5, c(WINDOW_BORDER))
-        .fill(c(BG))
+        .gradient(c("#f7f6f5"), c("#e8ecef"))
+        .border(0.55, c("#b5bbc1").alpha(0.85))
         .child(
             row()
                 .key("settings-header")
                 .window_drag()
                 .w_full()
                 .px(24.0)
-                .pt(20.0)
-                .pb(16.0)
-                .gap(12.0)
+                .pt(18.0)
+                .pb(14.0)
+                .gap(10.0)
                 .center_y()
                 .child(
                     text("⚙")
-                        .font(tok::TextStyle::new(20.0, 400.0))
-                        .color(c(MUTED)),
+                        .font(tok::TextStyle::new(21.0, 400.0))
+                        .color(c(GLASS_LABEL)),
                 )
                 .child(
                     text("Settings")
-                        .font(tok::TextStyle::new(20.0, 400.0))
-                        .color(c(INK)),
+                        .font(tok::TextStyle::new(21.0, 600.0))
+                        .color(glass_ink),
                 )
                 .child(el().grow(1.0))
                 .child(
@@ -2540,31 +2706,44 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("settings-caption-pill")
                         .radius(15.0)
                         .clip_rounded(15.0)
-                        .fill(c(CARD))
-                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| {
-                            tx.minimize()
-                        }))
-                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                        .fill(c("#ffffff").alpha(0.28))
+                        .border(0.5, c("#ffffff").alpha(0.50))
+                        .box_shadow(Shadow {
+                            y: 1.0,
+                            blur: 2.0,
+                            color: c("#000000").alpha(0.08),
+                            ..Shadow::default()
+                        })
+                        .child(glass_caption_button(
+                            ChromeIcon::Minimize,
+                            "Minimize",
+                            |tx| tx.minimize(),
+                        ))
+                        .child(glass_caption_button(maximized_icon, "Maximize", |tx| {
                             tx.toggle_maximized()
                         }))
-                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                        .child(glass_caption_button(ChromeIcon::Close, "Close", |tx| {
                             tx.close_window()
                         })),
                 ),
         )
         .child(
-            row()
-                .key("settings-tabs")
-                .w_full()
-                .px(24.0)
-                .pb(16.0)
-                .gap(8.0)
-                .child(tab_button("tab-general", "General", SettingsTab::General))
-                .child(tab_button(
-                    "tab-shortcuts",
-                    "Shortcuts",
-                    SettingsTab::Shortcuts,
-                )),
+            row().key("settings-tabs").w_full().px(24.0).pb(16.0).child(
+                row()
+                    .key("settings-tab-segments")
+                    .radius(10.0)
+                    .fill(c("#000000").alpha(0.05))
+                    .border(0.5, c("#ffffff").alpha(0.36))
+                    .px(3.0)
+                    .py(3.0)
+                    .gap(2.0)
+                    .child(tab_button("tab-general", "General", SettingsTab::General))
+                    .child(tab_button(
+                        "tab-shortcuts",
+                        "Shortcuts",
+                        SettingsTab::Shortcuts,
+                    )),
+            ),
         )
         .child(
             el().key("settings-scroll")
@@ -2576,7 +2755,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("settings-content")
                         .w_full()
                         .px(24.0)
-                        .pb(20.0)
+                        .pb(24.0)
                         .child(content)
                         .scroll(ScrollSpec::default())
                         .shrink()
@@ -2588,11 +2767,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             el().key("settings-notice-wrap")
                 .w_full()
                 .px(24.0)
-                .pb(16.0)
+                .pb(14.0)
                 .child(
                     text(s.settings_notice.clone())
                         .font(small())
-                        .color(c(MUTED)),
+                        .color(glass_muted),
                 ),
         );
     }
@@ -3244,14 +3423,10 @@ mod tests {
     use super::*;
 
     fn test_dir() -> PathBuf {
-        std::env::temp_dir().join(format!(
-            "opencopper-rune-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ))
+        // Counter-unique: the clock alone ties when parallel tests start together.
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!("opencopper-rune-test-{}-{n}", std::process::id()))
     }
 
     fn test_state() -> State {
