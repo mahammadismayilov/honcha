@@ -88,6 +88,29 @@ impl Native {
         #[cfg(not(windows))]
         let _ = enabled;
     }
+    /// Records the configured global chords before the hotkey thread starts.
+    pub fn configure_hotkeys(settings: &crate::model::Settings) {
+        #[cfg(windows)]
+        windows_impl::configure_hotkeys(settings);
+        #[cfg(not(windows))]
+        let _ = settings;
+    }
+    /// Re-registers one global chord (id 1 capture, 2 summon), restoring `old` on failure.
+    pub fn set_hotkey(
+        id: i32,
+        new: crate::model::Hotkey,
+        old: crate::model::Hotkey,
+    ) -> anyhow::Result<()> {
+        #[cfg(windows)]
+        {
+            windows_impl::apply_hotkey(id, new, old)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (id, new, old);
+            Ok(())
+        }
+    }
     /// Registers or removes the per-user Run entry that launches this executable at login.
     pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
         #[cfg(windows)]
@@ -201,9 +224,9 @@ mod windows_impl {
                     SetWinEventHook, UIA_TextPatternId, UnhookWinEvent,
                 },
                 Input::KeyboardAndMouse::{
-                    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-                    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, ReleaseCapture,
-                    SendInput, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
+                    GetAsyncKeyState, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
+                    KEYBDINPUT, KEYEVENTF_KEYUP, RegisterHotKey, ReleaseCapture, SendInput,
+                    UnregisterHotKey, VIRTUAL_KEY, VK_CONTROL, VK_MENU, VK_SHIFT,
                 },
                 Shell::{
                     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -217,6 +240,9 @@ mod windows_impl {
     static SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
     static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
     static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
+    static HOTKEY_CONFIG: Mutex<Option<(crate::model::Hotkey, crate::model::Hotkey)>> =
+        Mutex::new(None);
     static BUSY: AtomicBool = AtomicBool::new(false);
     pub fn window_action(handle: isize, action: WindowAction) -> Result<()> {
         let hwnd = HWND(handle as *mut _);
@@ -1178,6 +1204,65 @@ mod windows_impl {
             let _ = DestroyMenu(menu);
         }
     }
+    pub fn configure_hotkeys(settings: &crate::model::Settings) {
+        let fallback = || {
+            (
+                crate::model::Hotkey::parse("Ctrl+Shift+Space").unwrap(),
+                crate::model::Hotkey::parse("Ctrl+Alt+Space").unwrap(),
+            )
+        };
+        let pair = match (
+            crate::model::Hotkey::parse(&settings.capture_hotkey),
+            crate::model::Hotkey::parse(&settings.summon_hotkey),
+        ) {
+            (Ok(capture), Ok(summon)) => (capture, summon),
+            _ => fallback(),
+        };
+        if let Ok(mut config) = HOTKEY_CONFIG.lock() {
+            *config = Some(pair);
+        }
+    }
+    fn tray_hwnd() -> HWND {
+        HWND(TRAY_WINDOW.load(Ordering::Relaxed) as *mut _)
+    }
+    /// Swap one registered chord; on conflict the previous chord is restored.
+    pub fn apply_hotkey(
+        id: i32,
+        new: crate::model::Hotkey,
+        old: crate::model::Hotkey,
+    ) -> Result<()> {
+        let hwnd = tray_hwnd();
+        ensure!(!hwnd.0.is_null(), "Shortcut thread is unavailable");
+        unsafe {
+            let _ = UnregisterHotKey(Some(hwnd), id);
+            if RegisterHotKey(
+                Some(hwnd),
+                id,
+                HOT_KEY_MODIFIERS(new.win32_mods()),
+                new.vk as u32,
+            )
+            .is_err()
+            {
+                let _ = RegisterHotKey(
+                    Some(hwnd),
+                    id,
+                    HOT_KEY_MODIFIERS(old.win32_mods()),
+                    old.vk as u32,
+                );
+                bail!("{} is in use by another app", new.label());
+            }
+        }
+        if let Ok(mut config) = HOTKEY_CONFIG.lock()
+            && let Some(pair) = config.as_mut()
+        {
+            if id == 1 {
+                pair.0 = new;
+            } else {
+                pair.1 = new;
+            }
+        }
+        Ok(())
+    }
     pub fn configure_gestures(settings: &crate::model::Settings) {
         if let Ok(mut taps) = TAPS
             .get_or_init(|| Mutex::new(TapDetector::default()))
@@ -1224,6 +1309,7 @@ mod windows_impl {
             .ok();
             let mut tray = NOTIFYICONDATAW::default();
             if let Some(hwnd) = tray_window {
+                TRAY_WINDOW.store(hwnd.0 as isize, Ordering::Relaxed);
                 tray.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
                 tray.hWnd = hwnd;
                 tray.uID = 1;
@@ -1236,13 +1322,24 @@ mod windows_impl {
                 tray.szTip[..tip.len()].copy_from_slice(&tip);
                 let _ = Shell_NotifyIconW(NIM_ADD, &tray);
             }
+            let (capture_hk, summon_hk) = HOTKEY_CONFIG
+                .lock()
+                .ok()
+                .and_then(|config| *config)
+                .unwrap_or_else(|| {
+                    (
+                        crate::model::Hotkey::parse("Ctrl+Shift+Space").unwrap(),
+                        crate::model::Hotkey::parse("Ctrl+Alt+Space").unwrap(),
+                    )
+                });
             let hook =
                 SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), Some(HINSTANCE(module.0)), 0);
             if hook.is_err() {
                 panel::disable_restore();
-                output(NativeEvent::Status(
-                    "Double Shift is unavailable; use Ctrl+Shift+Space".into(),
-                ));
+                output(NativeEvent::Status(format!(
+                    "Double Shift is unavailable; use {}",
+                    capture_hk.label()
+                )));
             }
             let mouse_hook =
                 SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), Some(HINSTANCE(module.0)), 0);
@@ -1261,15 +1358,37 @@ mod windows_impl {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
-            if RegisterHotKey(None, 1, MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT, 0x20).is_err() {
-                output(NativeEvent::Status(
-                    "Ctrl+Shift+Space is in use by another app".into(),
-                ));
+            let tray_hwnd = tray_hwnd();
+            let hotkey_target = if tray_hwnd.0.is_null() {
+                None
+            } else {
+                Some(tray_hwnd)
+            };
+            if RegisterHotKey(
+                hotkey_target,
+                1,
+                HOT_KEY_MODIFIERS(capture_hk.win32_mods()),
+                capture_hk.vk as u32,
+            )
+            .is_err()
+            {
+                output(NativeEvent::Status(format!(
+                    "{} is in use by another app",
+                    capture_hk.label()
+                )));
             }
-            if RegisterHotKey(None, 2, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 0x20).is_err() {
-                output(NativeEvent::Status(
-                    "Ctrl+Alt+Space is in use by another app".into(),
-                ));
+            if RegisterHotKey(
+                hotkey_target,
+                2,
+                HOT_KEY_MODIFIERS(summon_hk.win32_mods()),
+                summon_hk.vk as u32,
+            )
+            .is_err()
+            {
+                output(NativeEvent::Status(format!(
+                    "{} is in use by another app",
+                    summon_hk.label()
+                )));
             }
             let mut msg = MSG::default();
             while GetMessageW(&mut msg, None, 0, 0).as_bool() {

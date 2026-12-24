@@ -43,6 +43,187 @@ pub struct Settings {
     pub always_on_top: bool,
     #[serde(default)]
     pub start_with_windows: bool,
+    #[serde(default = "default_capture_hotkey")]
+    pub capture_hotkey: String,
+    #[serde(default = "default_summon_hotkey")]
+    pub summon_hotkey: String,
+}
+fn default_capture_hotkey() -> String {
+    "Ctrl+Shift+Space".into()
+}
+fn default_summon_hotkey() -> String {
+    "Ctrl+Alt+Space".into()
+}
+
+/// Modifier bits for [`Hotkey`]. Internal to storage; Win32 flags are mapped at registration.
+pub const HOTKEY_CTRL: u32 = 1;
+pub const HOTKEY_ALT: u32 = 2;
+pub const HOTKEY_SHIFT: u32 = 4;
+pub const HOTKEY_WIN: u32 = 8;
+
+/// A global chord such as Ctrl+Shift+Space, stored in settings as a label string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hotkey {
+    pub mods: u32,
+    pub vk: u16,
+}
+fn hotkey_key_name(vk: u16) -> Option<String> {
+    let named = match vk {
+        0x20 => "Space",
+        0x0D => "Enter",
+        0x09 => "Tab",
+        0x08 => "Backspace",
+        0x2E => "Delete",
+        0x24 => "Home",
+        0x23 => "End",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x25 => "Left",
+        0x26 => "Up",
+        0x27 => "Right",
+        0x28 => "Down",
+        0x2D => "Insert",
+        0xBC => "Comma",
+        0xBE => "Period",
+        0xBA => "Semicolon",
+        0xDE => "Quote",
+        0xDB => "BracketLeft",
+        0xDD => "BracketRight",
+        0xDC => "Backslash",
+        0xBD => "Minus",
+        0xBB => "Equal",
+        0xBF => "Slash",
+        0xC0 => "Backtick",
+        _ => "",
+    };
+    if !named.is_empty() {
+        return Some(named.into());
+    }
+    match vk {
+        0x41..=0x5A | 0x30..=0x39 => char::from_u32(vk as u32).map(|c| c.to_string()),
+        0x70..=0x87 => Some(format!("F{}", vk - 0x6F)),
+        _ => None,
+    }
+}
+fn hotkey_vk(name: &str) -> Option<u16> {
+    let named: &[(&str, u16)] = &[
+        ("Space", 0x20),
+        ("Enter", 0x0D),
+        ("Tab", 0x09),
+        ("Backspace", 0x08),
+        ("Delete", 0x2E),
+        ("Home", 0x24),
+        ("End", 0x23),
+        ("PageUp", 0x21),
+        ("PageDown", 0x22),
+        ("Left", 0x25),
+        ("Up", 0x26),
+        ("Right", 0x27),
+        ("Down", 0x28),
+        ("Insert", 0x2D),
+        ("Comma", 0xBC),
+        ("Period", 0xBE),
+        ("Semicolon", 0xBA),
+        ("Quote", 0xDE),
+        ("BracketLeft", 0xDB),
+        ("BracketRight", 0xDD),
+        ("Backslash", 0xDC),
+        ("Minus", 0xBD),
+        ("Equal", 0xBB),
+        ("Slash", 0xBF),
+        ("Backtick", 0xC0),
+        ("Escape", 0x1B),
+    ];
+    if let Some((_, vk)) = named.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+        return Some(*vk);
+    }
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if c.is_ascii_alphanumeric() => Some(c.to_ascii_uppercase() as u16),
+        (Some('f' | 'F'), Some(_)) if name[1..].chars().all(|c| c.is_ascii_digit()) => {
+            let n: u16 = name[1..].parse().ok()?;
+            (1..=24).contains(&n).then_some(0x6F + n)
+        }
+        _ => None,
+    }
+}
+impl Hotkey {
+    pub fn parse(label: &str) -> Result<Self> {
+        let parts: Vec<&str> = label.split('+').map(str::trim).collect();
+        ensure!(
+            parts.len() >= 2 && parts.iter().all(|p| !p.is_empty()),
+            "Invalid shortcut '{label}'"
+        );
+        let mut mods = 0;
+        for part in &parts[..parts.len() - 1] {
+            mods |= if part.eq_ignore_ascii_case("Ctrl") || part.eq_ignore_ascii_case("Control") {
+                HOTKEY_CTRL
+            } else if part.eq_ignore_ascii_case("Alt") {
+                HOTKEY_ALT
+            } else if part.eq_ignore_ascii_case("Shift") {
+                HOTKEY_SHIFT
+            } else if part.eq_ignore_ascii_case("Win") || part.eq_ignore_ascii_case("Super") {
+                HOTKEY_WIN
+            } else {
+                bail!("Invalid shortcut '{label}'");
+            };
+        }
+        let vk = hotkey_vk(parts[parts.len() - 1])
+            .ok_or_else(|| anyhow::anyhow!("Invalid shortcut '{label}'"))?;
+        let hotkey = Self { mods, vk };
+        hotkey.validate()?;
+        Ok(hotkey)
+    }
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.mods & (HOTKEY_CTRL | HOTKEY_ALT | HOTKEY_WIN) != 0,
+            "A shortcut needs Ctrl, Alt, or Win"
+        );
+        ensure!(
+            self.vk != 0 && self.vk != 0x1B && hotkey_key_name(self.vk).is_some(),
+            "Invalid shortcut key"
+        );
+        Ok(())
+    }
+    pub fn label(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.mods & HOTKEY_CTRL != 0 {
+            parts.push("Ctrl".into());
+        }
+        if self.mods & HOTKEY_ALT != 0 {
+            parts.push("Alt".into());
+        }
+        if self.mods & HOTKEY_SHIFT != 0 {
+            parts.push("Shift".into());
+        }
+        if self.mods & HOTKEY_WIN != 0 {
+            parts.push("Win".into());
+        }
+        parts.push(hotkey_key_name(self.vk).unwrap_or_default());
+        parts.join("+")
+    }
+    /// Win32 RegisterHotKey modifier flags, with repeat suppression.
+    pub fn win32_mods(&self) -> u32 {
+        const MOD_ALT: u32 = 0x0001;
+        const MOD_CONTROL: u32 = 0x0002;
+        const MOD_SHIFT: u32 = 0x0004;
+        const MOD_WIN: u32 = 0x0008;
+        const MOD_NOREPEAT: u32 = 0x4000;
+        let mut mods = MOD_NOREPEAT;
+        if self.mods & HOTKEY_CTRL != 0 {
+            mods |= MOD_CONTROL;
+        }
+        if self.mods & HOTKEY_ALT != 0 {
+            mods |= MOD_ALT;
+        }
+        if self.mods & HOTKEY_SHIFT != 0 {
+            mods |= MOD_SHIFT;
+        }
+        if self.mods & HOTKEY_WIN != 0 {
+            mods |= MOD_WIN;
+        }
+        mods
+    }
 }
 fn default_toggle_shift() -> bool {
     true
@@ -78,6 +259,8 @@ impl Default for Data {
                 shift_hold_limit_ms: 500,
                 always_on_top: false,
                 start_with_windows: false,
+                capture_hotkey: default_capture_hotkey(),
+                summon_hotkey: default_summon_hotkey(),
             },
         }
     }
@@ -94,6 +277,11 @@ impl Data {
                 && (100..=1000).contains(&self.settings.shift_hold_limit_ms),
             "Invalid Shift gesture timing"
         );
+        let capture =
+            Hotkey::parse(&self.settings.capture_hotkey).context("Invalid capture shortcut")?;
+        let summon =
+            Hotkey::parse(&self.settings.summon_hotkey).context("Invalid show shortcut")?;
+        ensure!(capture != summon, "Capture and show shortcuts must differ");
         let mut sections = HashSet::new();
         for s in &self.sections {
             ensure!(
@@ -369,6 +557,8 @@ mod tests {
             "shift_tap_interval_ms",
             "shift_hold_limit_ms",
             "start_with_windows",
+            "capture_hotkey",
+            "summon_hotkey",
         ] {
             settings.remove(key);
         }
@@ -381,6 +571,8 @@ mod tests {
         assert!(!store.data.settings.double_shift);
         assert!(store.data.settings.right_shift_toggle);
         assert!(!store.data.settings.start_with_windows);
+        assert_eq!(store.data.settings.capture_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(store.data.settings.summon_hotkey, "Ctrl+Alt+Space");
         assert_eq!(store.data.settings.shift_tap_interval_ms, 400);
         store
             .change(|d| {
@@ -399,6 +591,41 @@ mod tests {
                     Ok(())
                 })
                 .is_err()
+        );
+    }
+    #[test]
+    fn hotkey_parse_label_roundtrip_and_validation() {
+        let capture = Hotkey::parse("Ctrl+Shift+Space").unwrap();
+        assert_eq!(capture.mods, HOTKEY_CTRL | HOTKEY_SHIFT);
+        assert_eq!(capture.vk, 0x20);
+        assert_eq!(capture.label(), "Ctrl+Shift+Space");
+        assert_eq!(Hotkey::parse(&capture.label()).unwrap(), capture);
+        let f4 = Hotkey::parse("alt+f4").unwrap();
+        assert_eq!(f4.label(), "Alt+F4");
+        assert_eq!(f4.vk, 0x73);
+        assert!(Hotkey::parse("A").is_err(), "plain key must be rejected");
+        assert!(
+            Hotkey::parse("Shift+A").is_err(),
+            "Shift alone must be rejected"
+        );
+        assert!(Hotkey::parse("Ctrl+Nope").is_err());
+        assert!(Hotkey::parse("Ctrl+Escape").is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        assert!(
+            s.change(|d| {
+                d.settings.summon_hotkey = d.settings.capture_hotkey.clone();
+                Ok(())
+            })
+            .is_err(),
+            "identical capture and summon chords must be rejected"
+        );
+        assert!(
+            s.change(|d| {
+                d.settings.capture_hotkey = "Win+K".into();
+                Ok(())
+            })
+            .is_ok()
         );
     }
     #[test]
