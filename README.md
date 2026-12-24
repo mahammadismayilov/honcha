@@ -1,71 +1,119 @@
-# OpenCopper
+<div align="center">
+  <img src="resources/windows/opencopper.png" alt="OpenCopper app icon" width="112">
+  <h1>OpenCopper</h1>
+  <p><strong>Save useful answers, collect context, and queue the prompts you want to try next.</strong></p>
+  <p>A native, local-first Windows prompt backlog with direct Win32 and UI Automation integration.<br>
+  Built in Rust with <a href="https://github.com/anomalyco/rune">Rune</a> (native GPU UI). No Electron, webview, account, or telemetry.</p>
+  <p>
+    <a href="https://github.com/mahammadismayilov/opencopper/releases/latest">
+      <img src="https://img.shields.io/badge/Download_for_Windows-0.3.7-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download OpenCopper 0.3.7 for Windows">
+    </a>
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Platform-Windows_10_%7C_11_x64-394148?style=flat-square" alt="Platform: Windows 10 and 11 x64">
+    <img src="https://img.shields.io/badge/Rust_%2B_Rune-Native_GPU_UI-b4532a?style=flat-square" alt="Built with Rust and Rune">
+    <img src="https://img.shields.io/badge/Data-Local--first-394148?style=flat-square" alt="Local-first data">
+    <img src="https://img.shields.io/badge/License-MIT-394148?style=flat-square" alt="License: MIT">
+  </p>
+</div>
 
-A native Windows companion for AI-assisted work. Save useful answers, collect context, and queue the prompts you want to try next. Built in **Rust with Rune** (the native GPU UI framework by the OpenCode team), with direct Win32 and UI Automation integration. No Electron, browser runtime, account, sync, or telemetry.
+<p align="center">
+  <img src="docs/demo.gif" alt="OpenCopper demo: write a note, save it, then search your notes" width="400">
+</p>
 
-Independent software inspired by [Copper](https://shadcn.com/copper), not affiliated with its creator. See [the research notes](docs/research.md) for the product demo and creator posts used to establish the workflow.
+## Why OpenCopper
 
-## Run on Windows
+- **Capture from anywhere.** `Ctrl+Shift+Space` or double-tap Left Shift captures selected text from another app without stealing focus. Windows UI Automation is tried first, with a clipboard fallback that restores your original clipboard.
+- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, and a built-in sketch pad. Right-click a note to complete, expand, edit, merge, move, or delete it.
+- **Reuse and send.** Multi-select notes, copy them as Markdown, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
+- **Find and switch fast.** `Ctrl+F` searches notes, sources, and attachment names. `Ctrl+K` opens a section switcher; saving `# Name` alone creates that section. Remap global shortcuts and double-tap timing in Settings.
+- **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with JSON backup and restore that includes attachments.
+- **Native, not wrapped.** One self-contained executable built with Rust and Rune on wgpu/Direct3D 12, with Win32 window, taskbar, tray, and capture integration.
 
-Extract `OpenCopper-windows-x64.zip` and run `OpenCopper.exe`, or run `OpenCopper-Setup-0.3.7.exe` for the guided installer (per-user install with shortcuts and uninstall support). Version 0.3.7 is an optimized, self-contained native release build. Its rendering shaders are embedded in the executable. It does not need Node, Rust, PowerShell, a Cargo checkout, the Windows SDK, or a separate Visual C++ runtime on the user's machine. Windows 10 version 1903 or newer / Windows 11, x64, with a Direct3D 12-capable graphics driver.
+## Screenshots
 
-Quit the previous version with **Ctrl+Q** before starting this update.
+<table>
+  <tr>
+    <td align="center"><img src="docs/screenshot.png" alt="OpenCopper main window showing notes in a section" width="300"></td>
+    <td align="center"><img src="docs/settings-general.png" alt="OpenCopper Settings, General tab" width="320"></td>
+    <td align="center"><img src="docs/settings-shortcuts.png" alt="OpenCopper Settings, Shortcuts tab" width="320"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Notes and sections</sub></td>
+    <td align="center"><sub>Settings: General</sub></td>
+    <td align="center"><sub>Settings: Shortcuts</sub></td>
+  </tr>
+</table>
 
-The release build can be produced with the included PowerShell script or GitHub Actions workflow (`windows-2025` runner, MSVC), which also renders the extracted package headlessly as a first-render check. Capture, focus switching, shortcuts, tray behavior, and window controls still need testing on a real Windows desktop — the interactive suites in `tests/windows-panel.rs` and `tests/windows-capture.rs` cover the Win32 paths there.
+## Install on Windows
 
-If startup fails, run the executable from a terminal: Rune prints framework diagnostics and the error chain to stderr.
+**Installer (recommended):** download [`OpenCopper-Setup-0.3.7.exe`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-Setup-0.3.7.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
 
-## Use it
+**Portable:** download [`OpenCopper-windows-x64.zip`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-windows-x64.zip), extract it, and run `OpenCopper.exe`.
 
-- Write a note or prompt, then click **Save** or press **Ctrl+Enter**. Notes support native Markdown rendering. Drafts are only committed when you save.
-- Notes are grouped under section headings. Click a heading to choose where new notes go; **New section** in the header’s right-click menu adds a group. Search matches note text, source application titles, and attachment names across sections. **Show completed notes** in that menu reveals completed notes.
-- Click a note to select it; **Ctrl-click** adds or removes notes from the selection. **Ctrl+C** copies one note directly, or multiple notes as a Markdown list. **Ctrl+M** merges the selection in its original order.
-- Right-click a note for **Copy**, **Copy as List**, completion, expand, edit, merge, moving between sections, and delete. **Send to Previous App** or **Ctrl+Enter** with notes selected copies them and pastes into the previous Windows app. It does not submit the prompt or press Enter in that app. If Windows blocks focus/input, the text remains available to paste manually.
-- **Ctrl+Shift+Space** captures selected text from another app. **Left Shift × 2** does the same and can be disabled independently in Settings. Capture runs in a separate process with an eight-second timeout. It tries Windows UI Automation on an MTA thread first, then an explicit Ctrl+C after backing up the clipboard data. Completed fallback captures restore the original clipboard; a newer clipboard update is preserved. Provider failure or timeout reports an error without terminating the notes app. Capture saves without activating the panel; summon it when you want to review the note. Capture errors remain available in the panel status and startup log. There is no background clipboard history. Recognized password fields are excluded.
-- **Right Shift × 2** toggles the panel: summon it from another app or hide it when focused. **Ctrl+Alt+Space** or the tray icon summons it. Summoning focuses the composer and keeps your draft; hiding returns focus to the external app you came from when Windows allows it. The **minimize**, **maximize/restore**, and **close** buttons share the search row with a settings gear. Close or **Alt+F4** hides the Windows window; **Ctrl+Q** or **Quit OpenCopper** in the header’s right-click menu exits it. **Always on top** is in settings. Drag the empty padding or gaps around the header to move the window. Double-click that area to maximize or restore.
-- **Ctrl+K** opens the section switcher: type to filter, **Enter** or click to switch the active section. **Ctrl+F** focuses search; **Ctrl+N** focuses the composer. Typing `# Name` alone as a draft and pressing **Ctrl+Enter** creates that section and switches to it instead of saving a note. **Escape** closes a panel or clears the note selection, then hides the Windows window.
-- Click the composer or press **Ctrl+N** to reveal **File**, **Sketch**, and **Save**. **File** copies attachments into the data folder. **Sketch** supports pen, boxes, ellipses, colors, and undo. Attach the resulting PNG to a prompt or copy the image straight into another app.
-- Click the **gear** to open a separate **Settings** window. **General** contains always-on-top, start with Windows, Shift gestures with adjustable tap timing, and backup tools; **Shortcuts** lists keyboard commands and lets you remap the global capture and show chords (click a chord, then press the new keys; **Esc** cancels, conflicts keep the old chord). Repeated clicks focus the same window. Its close button or **Escape** closes only settings, preserving the notes window and draft. Preferences save immediately. Settings offers full backup export/restore, including attachments. Import asks before replacing existing notes. Each successful write also preserves the previous JSON file as `notes.json.bak`.
+Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direct3D 12-capable graphics driver. The release build is self-contained: no Node, Rust, PowerShell, Cargo checkout, Windows SDK, or separate Visual C++ runtime is needed. On 0.3.6 and earlier, click the **Update** pill in the header to upgrade in place.
 
-Notes and attachments are stored in the Windows local application-data directory returned by `directories::ProjectDirs` (normally `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`). Settings → **Open data folder** shows the actual location. They are ordinary local files, not encrypted. Removing a note retains its attachment files so deleting a note does not unexpectedly delete your context. Exported backups contain saved notes and their referenced attachments.
+## Shortcuts
 
-## Build on Windows
+| Action | Default |
+| --- | --- |
+| Capture selected text | `Ctrl+Shift+Space` or double-tap Left Shift |
+| Show or hide notes | `Ctrl+Alt+Space`, double-tap Right Shift, or tray icon |
+| New note | `Ctrl+N` |
+| Search notes | `Ctrl+F` |
+| Switch section | `Ctrl+K` |
+| Save draft / send selection | `Ctrl+Enter` |
+| Copy selected notes | `Ctrl+C` |
+| Merge selected notes | `Ctrl+M` |
+| Dismiss or hide notes | `Esc` |
+| Quit OpenCopper | `Ctrl+Q` |
 
-Install [Rust](https://rustup.rs) and Visual Studio Build Tools with **Desktop development with C++** and the Windows 10/11 SDK. From the repository:
+The two global chords are remappable in **Settings > Shortcuts**; conflicts keep the old chord, and **Reset** restores the defaults. Shift gestures and tap timing are in **Settings > General**.
+
+## Good to know
+
+- **Sending is paste-only.** Send to Previous App copies the note text and pastes it into the previous window; it does not press Enter or submit the prompt. If Windows blocks focus or input, the text stays available to paste manually.
+- **Capture stays simple.** Standard Windows controls are read through UI Automation first, with clipboard copy and restore as fallback. Password fields are excluded, and there is no clipboard history.
+- **Backups are plain JSON.** Settings includes export, restore, and **Open data folder**. Each successful write keeps the previous file as `notes.json.bak`. Import asks before replacing existing notes; limits are 250 MB per backup and 50 MB per attachment.
+- **Window controls.** Close or `Alt+F4` hides the notes window; `Ctrl+Q` exits. Drag the header gaps to move the window and double-click them to maximize or restore.
+
+## Build from source
+
+Requirements: [Rust](https://rustup.rs) and Visual Studio Build Tools with **Desktop development with C++** and the Windows 10/11 SDK.
 
 ```powershell
 ./scripts/build-windows.ps1
 ```
 
-The script activates Visual C++ tooling, runs tests, builds the release executable, checks the embedded Common Controls v6 manifest using the SDK's `mt.exe`, creates the ZIP, then extracts it and renders the packaged app headlessly (`scripts/test-windows-package.ps1`) with disposable notes. It stops on failures. The pinned Rust toolchain and `Cargo.lock` make dependency resolution repeatable; the Rune framework and its five patched forks are pinned by git revision (see the workspace-root `Cargo.toml`).
+The script activates MSVC tooling, runs tests, builds the release executable, validates the embedded Common Controls v6 manifest with `mt.exe`, builds the custom Rune installer, creates the portable ZIP, and extracts the package for a headless first-render check.
 
-For development, run `cargo run --locked` in Developer PowerShell. GPU rendering is native Rune/wgpu (Direct3D 12 on Windows). Neither installation nor runtime uses a webview.
+For development, run the app from a checkout:
 
-## Development checks
-
-```sh
-cargo test --locked
-cargo clippy --all-targets --locked -- -D warnings
-cargo fmt --check
+```powershell
+cargo run --locked
 ```
 
-On Windows, the `windows-panel` suite creates disposable Win32 windows and exercises minimize, maximize, restore, drag, and close commands. That regression check needs an interactive desktop: set `OPENCOPPER_INTERACTIVE_TESTS=1` to run it and the capture suite, otherwise they skip (as they do in CI). The mouse-injection lib test is likewise `#[ignore]`d; run it with `cargo test -- --ignored` on a desktop. It never opens your notes.
+Checks used in CI and locally:
 
-The storage/backup unit tests run headlessly in the workspace unit suite (`cargo test --workspace --lib --bins --locked`). The native sketch PNG test is part of the unit suite.
+```sh
+cargo fmt --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+```
 
-Packaging is verified by `scripts/test-windows-package.ps1`, which extracts the ZIP and renders the packaged app headlessly (`--snap`) with disposable notes. The executable embeds its icon and Common Controls v6 manifest via `build.rs` (`embed-resource`); the build script's `mt.exe` check validates the embedded manifest in the produced binary.
+The interactive suites in `tests/windows_panel.rs` and `tests/windows_capture.rs` self-skip unless `OPENCOPPER_INTERACTIVE_TESTS=1` is set on a real Windows desktop. The pinned Rust toolchain and `Cargo.lock` keep dependency resolution repeatable; Rune and its patched forks are pinned by git revision in the workspace-root `Cargo.toml`.
 
-The Windows executable, taskbar/windows, and tray use the supplied rose-gold pen artwork, embedded at ten sizes from 16 to 256 pixels. The original transparent PNG is preserved in `resources/windows/opencopper.png`.
+## Project layout
 
-Notes show their full text by default; use the context menu to collapse a note. The composer grows to eight lines and then scrolls. Enter adds a newline, Ctrl+Enter saves, and Ctrl+Home / Ctrl+End move through a long draft.
+- `src/` - framework-free model, storage, version check, and Win32 / UI Automation native layer.
+- `apps/opencopper/` - Rune desktop app and UI, including the glass search bar, notes list, composer, sketch pad, and Settings window.
+- `apps/installer/` - custom Rune installer.
+- `scripts/` - release packaging and extracted-package verification.
 
-The UI follows Copper's compact search row, section dividers, pale rounded cards, blue selection outlines, and collapsed composer. The search bar and composer float as liquid glass, and notes scroll underneath. The window has an opaque interior, Win11-default 8-DIP corners (square when maximized), and a one-physical-pixel gray outline, drawn on Rune's transparent custom-titlebar frame; note and composer radii match the window radius family (8 DIP). Control hover fills use square slots clipped to the shared pill; individual buttons have no corner radius. Maximized windows use square edges. Note entry and selection, the composer toolbar, and settings/sketch panels use short transitions, skipped when Windows client-area animations are disabled. [Current screenshot](docs/screenshot.png) and [settings](docs/settings-general.png) are headless renders of the real Rune app; Windows controls and the desktop compositor still need a real Windows desktop to validate.
+## Credits
 
-Windows is the target platform. Rune's headless tooling (`--snap`, `--script`, `--tree`) drives UI verification without a display server; it does not validate Windows behavior. `cargo test --locked --test windows-panel` on an interactive Windows desktop exercises the native panel commands (separate-window lifecycle, settings ownership, draft preservation). `cargo test --locked --test windows-capture` on an interactive Windows desktop exercises Unicode selection capture from a separate Win32 app, clipboard restoration, empty selections, worker failure, timeout, and recovery. Set `OPENCOPPER_CAPTURE_APP_EXE` to an absolute release executable path to exercise that executable's helper entry point.
-
-## Scope
-
-This implements the core prompt backlog and the attachment/sketch workflow. Text annotations in sketches, cross-device sync, image thumbnails, and sending attached files to agents are not implemented. Attachments open as local context files; **Send** sends note text only. Export backups are limited to 250 MB on import and individual attachments to 50 MB.
+Independent software inspired by [Copper](https://shadcn.com/copper), not affiliated with its creator. Product research notes are in [docs/research.md](docs/research.md).
 
 ## License
 
-MIT for OpenCopper. Dependencies retain their licenses; see [THIRD_PARTY.md](THIRD_PARTY.md).
+MIT for OpenCopper. Dependencies retain their licenses; see [THIRD_PARTY.md](THIRD_PARTY.md) and `LICENSES/`.
