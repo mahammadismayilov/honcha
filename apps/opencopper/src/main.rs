@@ -2354,6 +2354,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     .child(
                         text("Notes stay on this device. Backups include attachments.")
                             .font(small())
+                            .wrap()
                             .color(c(GLASS_MUTED)),
                     ),
                 row()
@@ -2545,7 +2546,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .min_w(0.0)
                             .gap(2.0)
                             .child(text("Software updates").font(type_::BODY).color(c(INK)))
-                            .child(text(desc).font(small()).color(c(GLASS_MUTED))),
+                            .child(text(desc).font(small()).wrap().color(c(GLASS_MUTED))),
                     )
                     .child(button)
             }],
@@ -2553,6 +2554,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             text("Changes are saved automatically. No account or telemetry.")
                 .font(small())
+                .wrap()
                 .color(glass_muted)
                 .px(4.0),
         );
@@ -2623,6 +2625,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
                 .font(small())
+                .wrap()
                 .color(c(GLASS_MUTED))
                 .px(4.0),
         );
@@ -2771,6 +2774,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text(s.settings_notice.clone())
                         .font(small())
+                        .wrap()
                         .color(glass_muted),
                 ),
         );
