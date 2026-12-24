@@ -24,7 +24,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use opencopper::{
-    model::{Attachment, Note, Store},
+    model::{Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store},
     native::{Native, NativeEvent, WindowAction},
     version::is_newer_version,
 };
@@ -356,6 +356,21 @@ enum UpdateState {
     Failed(String),
 }
 
+/// Which global chord the Settings recorder is capturing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChordTarget {
+    Capture,
+    Summon,
+}
+impl ChordTarget {
+    fn id(self) -> i32 {
+        match self {
+            Self::Capture => 1,
+            Self::Summon => 2,
+        }
+    }
+}
+
 struct State {
     store: Store,
     native: Option<Native>,
@@ -373,6 +388,9 @@ struct State {
     section_name: TextEdit,
     composer_open: bool,
     section_open: bool,
+    section_switch_open: bool,
+    section_switch_query: TextEdit,
+    recording_chord: Option<ChordTarget>,
     drawing_open: bool,
     editing: Option<Uuid>,
     pending: Vec<Attachment>,
@@ -476,6 +494,7 @@ fn init() -> State {
     let native = if headless() {
         None
     } else {
+        Native::configure_hotkeys(&store.data.settings);
         let native = Native::start();
         native.gestures(&store.data.settings);
         native.pin(store.data.settings.always_on_top);
@@ -500,6 +519,9 @@ fn init() -> State {
         section_name: TextEdit::default(),
         composer_open: false,
         section_open: false,
+        section_switch_open: false,
+        section_switch_query: TextEdit::default(),
+        recording_chord: None,
         drawing_open: false,
         editing: None,
         pending: vec![],
@@ -555,9 +577,12 @@ impl State {
     }
 
     /// Port of GPUI `save`: new note or edit-in-place, then reset draft.
+    /// A single-line `# Name` draft (no attachments) switches section instead
+    /// of saving a note; captures never reach this path.
     fn save_note(&mut self, tx: &mut Tx) {
         let text = self.composer.text.clone();
         let pending = self.pending.clone();
+        let mut success = "Saved on this device.";
         let result = if let Some(id) = self.editing {
             self.store.change(|d| {
                 let n = d
@@ -573,6 +598,24 @@ impl State {
                 n.attachments.extend(pending);
                 Ok(())
             })
+        } else if pending.is_empty()
+            && let Some(name) = section_command(&text)
+        {
+            success = "Section switched.";
+            match self
+                .store
+                .data
+                .sections
+                .iter()
+                .find(|section| section.name.eq_ignore_ascii_case(&name))
+                .map(|section| section.id)
+            {
+                Some(id) => self.store.change(|d| {
+                    d.settings.active_section = id;
+                    Ok(())
+                }),
+                None => self.store.section(name),
+            }
         } else {
             self.store
                 .add(text, String::new(), self.pending.clone())
@@ -585,7 +628,7 @@ impl State {
             self.composer = TextEdit::default();
             tx.focus("root", false);
         }
-        self.report(result, "Saved on this device.");
+        self.report(result, success);
     }
 
     /// Port of GPUI `edit_note` (draft-dirty guard included).
@@ -915,9 +958,132 @@ impl State {
         self.settings_notice = self.status.clone();
     }
 
+    fn apply_chord(&mut self, target: ChordTarget, new: Hotkey) {
+        let settings = &self.store.data.settings;
+        let old = Hotkey::parse(match target {
+            ChordTarget::Capture => &settings.capture_hotkey,
+            ChordTarget::Summon => &settings.summon_hotkey,
+        })
+        .unwrap_or(match target {
+            ChordTarget::Capture => Hotkey::parse("Ctrl+Shift+Space").unwrap(),
+            ChordTarget::Summon => Hotkey::parse("Ctrl+Alt+Space").unwrap(),
+        });
+        let other = Hotkey::parse(match target {
+            ChordTarget::Capture => &settings.summon_hotkey,
+            ChordTarget::Summon => &settings.capture_hotkey,
+        })
+        .unwrap_or(old);
+        self.recording_chord = None;
+        if new == other {
+            self.status = "That shortcut already runs the other action.".into();
+            self.settings_notice = self.status.clone();
+            return;
+        }
+        // Register first; the native layer restores the old chord on conflict.
+        if self.native.is_some()
+            && let Err(error) = Native::set_hotkey(target.id(), new, old)
+        {
+            self.report(Err(error), "Shortcut saved.");
+            self.settings_notice = self.status.clone();
+            return;
+        }
+        let result = self.store.change(|data| {
+            match target {
+                ChordTarget::Capture => data.settings.capture_hotkey = new.label(),
+                ChordTarget::Summon => data.settings.summon_hotkey = new.label(),
+            }
+            Ok(())
+        });
+        if result.is_err() && self.native.is_some() {
+            let _ = Native::set_hotkey(target.id(), old, new);
+        }
+        self.report(result, "Shortcut saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn reset_chords(&mut self) {
+        self.recording_chord = None;
+        for (target, label) in [
+            (ChordTarget::Capture, "Ctrl+Shift+Space"),
+            (ChordTarget::Summon, "Ctrl+Alt+Space"),
+        ] {
+            if let Ok(hotkey) = Hotkey::parse(label) {
+                self.apply_chord(target, hotkey);
+            }
+        }
+    }
+
+    fn adjust_timing(&mut self, interval: bool, delta: i32) {
+        let result = self.store.change(|data| {
+            if interval {
+                let value = data.settings.shift_tap_interval_ms as i32 + delta;
+                data.settings.shift_tap_interval_ms = value.clamp(150, 1000) as u32;
+            } else {
+                let value = data.settings.shift_hold_limit_ms as i32 + delta;
+                data.settings.shift_hold_limit_ms = value.clamp(100, 1000) as u32;
+            }
+            Ok(())
+        });
+        if result.is_ok()
+            && let Some(native) = &self.native
+        {
+            native.gestures(&self.store.data.settings);
+        }
+        self.report(result, "Timing saved.");
+        self.settings_notice = self.status.clone();
+    }
+
+    fn open_section_switcher(&mut self) {
+        self.section_switch_open = true;
+        self.section_switch_query = TextEdit::default();
+    }
+
+    fn section_switch_matches(&self) -> Vec<Uuid> {
+        let query = self.section_switch_query.text.to_lowercase();
+        self.store
+            .data
+            .sections
+            .iter()
+            .filter(|section| query.is_empty() || section.name.to_lowercase().contains(&query))
+            .map(|section| section.id)
+            .collect()
+    }
+
+    fn switch_section(&mut self, id: Uuid) {
+        let name = self
+            .store
+            .data
+            .sections
+            .iter()
+            .find(|section| section.id == id)
+            .map(|section| section.name.clone())
+            .unwrap_or_default();
+        let result = self.store.change(|data| {
+            data.settings.active_section = id;
+            Ok(())
+        });
+        if result.is_ok() {
+            self.section_switch_open = false;
+            self.section_switch_query = TextEdit::default();
+            self.all = true;
+            self.status = format!("Active section: {name}.");
+        } else {
+            self.report(result, "");
+        }
+    }
+
+    fn pick_first_switch_match(&mut self) {
+        if let Some(id) = self.section_switch_matches().first().copied() {
+            self.switch_section(id);
+        }
+    }
+
     /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
     fn escape_ladder(&mut self) -> bool {
-        if self.section_open || self.drawing_open {
+        if self.section_switch_open {
+            self.section_switch_open = false;
+            self.section_switch_query = TextEdit::default();
+        } else if self.section_open || self.drawing_open {
             self.section_open = false;
             self.drawing_open = false;
         } else if !self.selected.is_empty() {
@@ -954,6 +1120,78 @@ impl State {
 // Keys
 // ---------------------------------------------------------------------------
 
+/// Maps a key event to a global chord, or `None` when it cannot be one
+/// (modifier alone, plain typing key, or Escape, which cancels recording).
+fn chord_from_event(ev: &KeyEvent) -> Option<Hotkey> {
+    let mut mods = 0;
+    if ev.mods.ctrl || ev.mods.cmd {
+        mods |= HOTKEY_CTRL;
+    }
+    if ev.mods.alt {
+        mods |= HOTKEY_ALT;
+    }
+    if ev.mods.shift {
+        mods |= HOTKEY_SHIFT;
+    }
+    if ev.mods.logo {
+        mods |= HOTKEY_WIN;
+    }
+    if mods & (HOTKEY_CTRL | HOTKEY_ALT | HOTKEY_WIN) == 0 {
+        return None;
+    }
+    let vk = match &ev.key {
+        Key::Command(c) => {
+            let c = c.to_ascii_uppercase();
+            match c {
+                'A'..='Z' | '0'..='9' => c as u16,
+                ',' => 0xBC,
+                '.' => 0xBE,
+                ';' => 0xBA,
+                '\'' => 0xDE,
+                '[' => 0xDB,
+                ']' => 0xDD,
+                '\\' => 0xDC,
+                '-' => 0xBD,
+                '=' => 0xBB,
+                '/' => 0xBF,
+                '`' => 0xC0,
+                _ => return None,
+            }
+        }
+        Key::Text(t) if t == " " => 0x20,
+        Key::Function(n) => 0x6F + u16::from(*n),
+        Key::Enter => 0x0D,
+        Key::Tab => 0x09,
+        Key::Backspace => 0x08,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Left => 0x25,
+        Key::Up => 0x26,
+        Key::Right => 0x27,
+        Key::Down => 0x28,
+        Key::Insert => 0x2D,
+        _ => return None,
+    };
+    let hotkey = Hotkey { mods, vk };
+    hotkey.validate().ok().map(|()| hotkey)
+}
+
+/// A single-line `# Name` / `## Name` composer draft: section command, not a note.
+fn section_command(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.contains('\n') {
+        return None;
+    }
+    let name = trimmed
+        .strip_prefix("## ")
+        .or_else(|| trimmed.strip_prefix("# "))?
+        .trim();
+    (!name.is_empty() && name.len() <= 160).then(|| name.to_string())
+}
+
 /// Window-wide capture (runs before focused routing, skipped during IME
 /// composition): quit, Escape ladder, and focus jumps work from anywhere.
 /// In the settings window only Ctrl+Q applies (its own capture closes on
@@ -974,6 +1212,11 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return s.escape_ladder();
     }
     if ev.is_command('k') {
+        s.open_section_switcher();
+        tx.focus("section-switch", false);
+        return true;
+    }
+    if ev.is_command('f') {
         tx.focus("search", false);
         return true;
     }
@@ -985,7 +1228,21 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-fn settings_key_capture(_s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+fn settings_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if let Some(target) = s.recording_chord {
+        if matches!(ev.key, Key::Escape) {
+            s.recording_chord = None;
+            s.settings_notice = "Shortcut unchanged.".into();
+            return true;
+        }
+        match chord_from_event(ev) {
+            Some(hotkey) => s.apply_chord(target, hotkey),
+            None => {
+                s.settings_notice = "Press Ctrl, Alt, or Win plus a key. Esc cancels.".into();
+            }
+        }
+        return true;
+    }
     if matches!(ev.key, Key::Escape) {
         tx.close_window();
         return true;
@@ -1791,6 +2048,99 @@ fn toggle_row(
         )
 }
 
+fn timing_row(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    value: u32,
+    interval: bool,
+) -> El {
+    let step_button = |suffix: &'static str, glyph: &'static str, delta: i32| {
+        el().key(format!("{key}-{suffix}"))
+            .role("button")
+            .label(label)
+            .radius(6.0)
+            .fill(c(BG))
+            .px(8.0)
+            .py(4.0)
+            .hover_fill(c("#dce1e5"))
+            .on_press(move |s: &mut State, _tx: &mut Tx| s.adjust_timing(interval, delta))
+            .child(text(glyph).font(type_::LABEL).color(c(INK)))
+    };
+    row()
+        .key(key)
+        .w_full()
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label).font(type_::BODY).color(c(INK)))
+                .child(text(description).font(small()).color(c(MUTED))),
+        )
+        .child(step_button("minus", "-", -50))
+        .child(
+            el().key(format!("{key}-value"))
+                .min_w(64.0)
+                .center()
+                .child(text(format!("{value} ms")).font(small()).color(c(MUTED))),
+        )
+        .child(step_button("plus", "+", 50))
+}
+
+fn chord_row(
+    key: &'static str,
+    label: &'static str,
+    description: &'static str,
+    current: &str,
+    recording: bool,
+    target: ChordTarget,
+) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .py(12.0)
+        .gap(16.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text(label).font(type_::BODY).color(c(INK)))
+                .child(text(description).font(small()).color(c(MUTED))),
+        )
+        .child(
+            el().key(format!("{key}-chord"))
+                .role("button")
+                .label(label)
+                .radius(6.0)
+                .fill(if recording { c("#dce9f7") } else { c(BG) })
+                .px(8.0)
+                .py(4.0)
+                .hover_fill(c("#dce1e5"))
+                .on_press(move |s: &mut State, _tx: &mut Tx| {
+                    s.recording_chord = if s.recording_chord == Some(target) {
+                        None
+                    } else {
+                        Some(target)
+                    };
+                })
+                .child(
+                    text(if recording {
+                        "Press keys… Esc cancels"
+                    } else {
+                        current
+                    })
+                    .font(small())
+                    .color(c(MUTED)),
+                ),
+        )
+}
+
 fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
     let maximized = cx.is_maximized();
     let outer = window_radius(maximized);
@@ -1840,6 +2190,20 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     "Show or hide your notes window.",
                     settings.right_shift_toggle,
                     |s: &mut State, _tx| s.toggle_right_shift(),
+                ),
+                timing_row(
+                    "tap-interval",
+                    "Double-tap interval",
+                    "How close together the two taps must be.",
+                    settings.shift_tap_interval_ms,
+                    true,
+                ),
+                timing_row(
+                    "hold-limit",
+                    "Tap hold limit",
+                    "A press held longer than this is not a tap.",
+                    settings.shift_hold_limit_ms,
+                    false,
                 ),
             ],
         ))
@@ -2041,42 +2405,79 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         ))
         .child(text("Changes are saved automatically. No account or telemetry.").font(small()).color(c(MUTED)));
 
+    let spaced = |label: &str| label.replace('+', " + ");
+    let mut shortcut_rows: Vec<El> = vec![
+        chord_row(
+            "capture-chord-row",
+            "Capture selected text",
+            "Global shortcut, from any app. Click, then press the new keys.",
+            &spaced(&settings.capture_hotkey),
+            s.recording_chord == Some(ChordTarget::Capture),
+            ChordTarget::Capture,
+        ),
+        chord_row(
+            "summon-chord-row",
+            "Show notes",
+            "Global shortcut, from any app. Click, then press the new keys.",
+            &spaced(&settings.summon_hotkey),
+            s.recording_chord == Some(ChordTarget::Summon),
+            ChordTarget::Summon,
+        ),
+    ];
+    for (label, keys) in [
+        ("Save draft / send selection", "Ctrl + Enter"),
+        ("Copy selected notes", "Ctrl + C"),
+        ("Merge selected notes", "Ctrl + M"),
+        ("Search notes", "Ctrl + F"),
+        ("Switch section", "Ctrl + K"),
+        ("New note", "Ctrl + N"),
+        ("Dismiss / hide notes", "Esc"),
+    ] {
+        shortcut_rows.push(
+            row()
+                .key(format!("shortcut-{label}"))
+                .w_full()
+                .py(12.0)
+                .gap(12.0)
+                .center_y()
+                .child(
+                    el().grow(1.0)
+                        .min_w(0.0)
+                        .child(text(label).font(type_::BODY).color(c(INK))),
+                )
+                .child(
+                    el().radius(6.0)
+                        .fill(c(BG))
+                        .px(8.0)
+                        .py(4.0)
+                        .child(text(keys).font(small()).color(c(MUTED))),
+                ),
+        );
+    }
+    shortcut_rows.push(
+        row()
+            .key("shortcut-reset-row")
+            .w_full()
+            .py(12.0)
+            .gap(12.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    text("Reset global shortcuts")
+                        .font(type_::BODY)
+                        .color(c(INK)),
+                ),
+            )
+            .child(
+                text_button("reset-shortcuts", "Reset", INK)
+                    .on_press(|s: &mut State, _tx: &mut Tx| s.reset_chords()),
+            ),
+    );
     let shortcuts = col()
         .key("settings-shortcuts")
         .w_full()
         .gap(16.0)
-        .child(settings_group(
-            "Keyboard shortcuts",
-            [
-                ("Capture selected text", "Ctrl + Shift + Space"),
-                ("Show notes", "Ctrl + Alt + Space"),
-                ("Save draft / send selection", "Ctrl + Enter"),
-                ("Copy selected notes", "Ctrl + C"),
-                ("Merge selected notes", "Ctrl + M"),
-                ("Search notes", "Ctrl + K"),
-                ("New note", "Ctrl + N"),
-                ("Dismiss / hide notes", "Esc"),
-            ]
-            .iter()
-            .map(|(label, keys)| {
-                row()
-                    .key(format!("shortcut-{label}"))
-                    .w_full()
-                    .py(12.0)
-                    .gap(12.0)
-                    .center_y()
-                    .child(el().grow(1.0).min_w(0.0).child(text(*label).font(type_::BODY).color(c(INK))))
-                    .child(
-                        el()
-                            .radius(6.0)
-                            .fill(c(BG))
-                            .px(8.0)
-                            .py(4.0)
-                            .child(text(*keys).font(small()).color(c(MUTED))),
-                    )
-            })
-            .collect(),
-        ))
+        .child(settings_group("Keyboard shortcuts", shortcut_rows))
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
                 .font(small())
@@ -2576,6 +2977,86 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if s.section_open {
         root = root.child(section_row.pin(Some(0.0), Some(HEADER_BAND), Some(0.0), None));
     }
+    if s.section_switch_open {
+        let matches = s.section_switch_matches();
+        let mut panel = col().key("section-switch-panel").w_full().gap(2.0).child(
+            row()
+                .key("section-switch-field-row")
+                .w_full()
+                .px(4.0)
+                .py(4.0)
+                .child(
+                    text_input(&s.section_switch_query, type_::BODY)
+                        .key("section-switch")
+                        .label("Switch section")
+                        .placeholder("Switch section", c(MUTED))
+                        .color(c(INK))
+                        .single_line()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .on_edit(|s: &mut State| &mut s.section_switch_query)
+                        .on_submit(|s: &mut State, _tx: &mut Tx| s.pick_first_switch_match()),
+                ),
+        );
+        if matches.is_empty() {
+            panel = panel.child(
+                el().key("section-switch-empty")
+                    .px(8.0)
+                    .py(6.0)
+                    .child(text("No matching section").font(small()).color(c(MUTED))),
+            );
+        }
+        for &id in matches.iter().take(6) {
+            let section = s.store.data.sections.iter().find(|x| x.id == id).unwrap();
+            let active = section.id == s.store.data.settings.active_section;
+            let name = section.name.clone();
+            panel = panel.child(
+                el().key(format!("switch-to-{id}"))
+                    .role("button")
+                    .label(name.clone())
+                    .w_full()
+                    .radius(8.0)
+                    .fill(if active {
+                        c("#dce9f7")
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(c("#dce1e5"))
+                    .px(8.0)
+                    .py(6.0)
+                    .on_press(move |s: &mut State, _tx: &mut Tx| s.switch_section(id))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text(name).font(type_::BODY).color(c(INK)))
+                            .child(el().grow(1.0))
+                            .child(
+                                text(if active { "Active" } else { "" })
+                                    .font(small())
+                                    .color(c(MUTED)),
+                            ),
+                    ),
+            );
+        }
+        let switch_top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
+        root = root.child(
+            el().key("section-switch-wrap")
+                .w_full()
+                .px(12.0)
+                .child(
+                    el().w_full()
+                        .radius(12.0)
+                        .border(0.5, c(WINDOW_BORDER))
+                        .fill(c(CARD))
+                        .px(8.0)
+                        .py(8.0)
+                        .child(panel),
+                )
+                .pin(Some(0.0), Some(switch_top), Some(0.0), None),
+        );
+    }
     if !s.status.is_empty() {
         let status_bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
         root = root.child(
@@ -2640,6 +3121,15 @@ fn main() {
             }),
             ("search-filtered", |s: &mut State| {
                 s.search = TextEdit::new("collect".to_string());
+            }),
+            ("section-switcher", |s: &mut State| {
+                let _ = s.store.section("Archive".into());
+                let _ = s.store.add(
+                    "Keep the receipt for the trip".into(),
+                    String::new(),
+                    vec![],
+                );
+                s.open_section_switcher();
             }),
             ("markdown-demo", |s: &mut State| {
                 let _ = s.store.add(
@@ -2795,6 +3285,9 @@ mod tests {
             section_name: TextEdit::default(),
             composer_open: false,
             section_open: false,
+            section_switch_open: false,
+            section_switch_query: TextEdit::default(),
+            recording_chord: None,
             drawing_open: false,
             editing: None,
             pending: vec![],
@@ -2909,6 +3402,108 @@ mod tests {
         assert!(s.escape_ladder());
         assert!(!s.drawing_open);
         assert!(s.selected.contains(&id), "selection survives panel close");
+    }
+
+    #[test]
+    fn section_command_parses_single_line_hash_only() {
+        assert_eq!(section_command("# Errands").as_deref(), Some("Errands"));
+        assert_eq!(section_command("## Errands").as_deref(), Some("Errands"));
+        assert_eq!(section_command("#Errands"), None);
+        assert_eq!(section_command("# "), None);
+        assert_eq!(section_command("# Errands\nbody text"), None);
+        assert_eq!(section_command("plain note"), None);
+    }
+
+    #[test]
+    fn hash_save_creates_then_switches_section_without_a_note() {
+        let mut s = test_state();
+        let notes = s.store.data.notes.len();
+        let sections = s.store.data.sections.len();
+        s.composer = edit_with_caret_end("# Errands".into());
+        s.composer_open = true;
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.notes.len(), notes);
+        assert_eq!(s.store.data.sections.len(), sections + 1);
+        assert_eq!(s.store.data.sections.last().unwrap().name, "Errands");
+        assert_eq!(
+            s.store.data.settings.active_section,
+            s.store.data.sections.last().unwrap().id
+        );
+        assert!(s.composer.text.is_empty());
+        assert_eq!(s.status, "Section switched.");
+        // Same name in different case switches instead of duplicating, and a
+        // multiline draft starting with a heading stays a note.
+        s.composer = edit_with_caret_end("# errands".into());
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.sections.len(), sections + 1);
+        s.composer = edit_with_caret_end("# Heading\nbody".into());
+        s.save_note(&mut Tx::default());
+        assert_eq!(s.store.data.notes.len(), notes + 1);
+    }
+
+    #[test]
+    fn section_switcher_filters_picks_and_escapes() {
+        let mut s = test_state();
+        s.store.section("Archive".into()).unwrap();
+        s.open_section_switcher();
+        assert!(s.section_switch_open);
+        s.section_switch_query = TextEdit::new("inb".to_string());
+        let matches = s.section_switch_matches();
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0], s.store.data.sections[0].id);
+        s.pick_first_switch_match();
+        assert_eq!(s.store.data.settings.active_section, matches[0]);
+        assert!(!s.section_switch_open);
+        s.open_section_switcher();
+        assert!(s.escape_ladder());
+        assert!(!s.section_switch_open);
+    }
+
+    #[test]
+    fn chord_from_event_maps_space_and_rejects_plain_keys() {
+        let mods = Mods {
+            ctrl: true,
+            cmd: true,
+            shift: true,
+            ..Default::default()
+        };
+        let ev = KeyEvent {
+            key: Key::Text(" ".into()),
+            mods,
+        };
+        assert_eq!(chord_from_event(&ev).unwrap().label(), "Ctrl+Shift+Space");
+        let plain = KeyEvent {
+            key: Key::Text("a".into()),
+            mods: Mods::default(),
+        };
+        assert_eq!(chord_from_event(&plain), None);
+        let letter = KeyEvent {
+            key: Key::Command('k'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Default::default()
+            },
+        };
+        assert_eq!(chord_from_event(&letter).unwrap().label(), "Ctrl+K");
+    }
+
+    #[test]
+    fn apply_chord_persists_and_rejects_conflicts() {
+        let mut s = test_state();
+        s.recording_chord = Some(ChordTarget::Capture);
+        s.apply_chord(ChordTarget::Capture, Hotkey::parse("Ctrl+Alt+J").unwrap());
+        assert_eq!(s.recording_chord, None);
+        assert_eq!(s.store.data.settings.capture_hotkey, "Ctrl+Alt+J");
+        // Reusing the capture chord for summon keeps both old chords.
+        s.apply_chord(ChordTarget::Summon, Hotkey::parse("Ctrl+Alt+J").unwrap());
+        assert_eq!(s.store.data.settings.summon_hotkey, "Ctrl+Alt+Space");
+        assert_eq!(s.store.data.settings.capture_hotkey, "Ctrl+Alt+J");
+        assert!(s.settings_notice.contains("already runs"));
+        // Reset restores both defaults.
+        s.reset_chords();
+        assert_eq!(s.store.data.settings.capture_hotkey, "Ctrl+Shift+Space");
+        assert_eq!(s.store.data.settings.summon_hotkey, "Ctrl+Alt+Space");
     }
 
     #[test]
