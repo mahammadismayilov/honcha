@@ -427,6 +427,54 @@ impl Store {
             Ok(())
         })
     }
+    /// Move one note to `target_section`. `before`: Some(other) inserts
+    /// immediately before that note (which must belong to `target_section`);
+    /// None appends to the end of `target_section`.
+    pub fn move_note(
+        &mut self,
+        note_id: Uuid,
+        target_section: Uuid,
+        before: Option<Uuid>,
+    ) -> Result<()> {
+        self.change(|d| {
+            ensure!(
+                d.sections.iter().any(|s| s.id == target_section),
+                "Section not found"
+            );
+            ensure!(d.notes.iter().any(|n| n.id == note_id), "Note not found");
+            if before == Some(note_id) {
+                return Ok(());
+            }
+            if let Some(other) = before {
+                let target = d
+                    .notes
+                    .iter()
+                    .find(|n| n.id == other)
+                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
+                ensure!(
+                    target.section_id == target_section,
+                    "Target note is not in that section"
+                );
+            }
+            let position = d
+                .notes
+                .iter()
+                .position(|n| n.id == note_id)
+                .expect("note existence checked above");
+            let mut note = d.notes.remove(position);
+            note.section_id = target_section;
+            let insert_at = match before {
+                Some(other) => d
+                    .notes
+                    .iter()
+                    .position(|n| n.id == other)
+                    .expect("target existence checked above"),
+                None => d.notes.len(),
+            };
+            d.notes.insert(insert_at, note);
+            Ok(())
+        })
+    }
     pub fn attachment_path(&self, id: &str) -> Result<PathBuf> {
         validate_attachment_id(id)?;
         Ok(self.directory.join("attachments").join(id))
@@ -689,6 +737,118 @@ mod tests {
             "broken"
         );
         assert!(validate_attachment_id("../../secret.txt").is_err());
+    }
+    fn section_note_texts(data: &Data, section: Uuid) -> Vec<&str> {
+        data.notes
+            .iter()
+            .filter(|n| n.section_id == section)
+            .map(|n| n.text.as_str())
+            .collect()
+    }
+    #[test]
+    fn move_note_reorders_within_section_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let section = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let b = s.add("B".into(), "".into(), vec![]).unwrap();
+        let c = s.add("C".into(), "".into(), vec![]).unwrap();
+        s.move_note(c, section, Some(a)).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+        s.move_note(a, section, Some(b)).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+        drop(s);
+        let s = Store::open(dir.path().into()).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+    }
+    #[test]
+    fn move_note_moves_across_sections_and_preserves_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let _b = s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Later".into()).unwrap();
+        let second = s.data.sections[1].id;
+        let x = s.add("X".into(), "".into(), vec![]).unwrap();
+        let y = s.add("Y".into(), "".into(), vec![]).unwrap();
+        s.move_note(a, second, Some(y)).unwrap();
+        assert_eq!(section_note_texts(&s.data, first), ["B"]);
+        assert_eq!(section_note_texts(&s.data, second), ["X", "A", "Y"]);
+        let moved = s.data.notes.iter().find(|n| n.id == a).unwrap();
+        assert_eq!(moved.section_id, second);
+        assert_eq!(s.data.notes.iter().find(|n| n.id == x).unwrap().text, "X");
+    }
+    #[test]
+    fn move_note_to_end_and_empty_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Empty".into()).unwrap();
+        let empty = s.data.sections[1].id;
+        s.move_note(a, empty, None).unwrap();
+        assert_eq!(section_note_texts(&s.data, empty), ["A"]);
+        assert_eq!(section_note_texts(&s.data, first), ["B"]);
+        let b = s.data.notes.iter().find(|n| n.text == "B").unwrap().id;
+        s.move_note(b, empty, None).unwrap();
+        assert_eq!(section_note_texts(&s.data, empty), ["A", "B"]);
+    }
+    #[test]
+    fn move_note_rejects_bad_ids_and_foreign_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        s.section("Later".into()).unwrap();
+        let second = s.data.sections[1].id;
+        let x = s.add("X".into(), "".into(), vec![]).unwrap();
+        let before = fs::read(s.directory.join("notes.json")).unwrap();
+        assert_eq!(
+            s.move_note(Uuid::new_v4(), first, None)
+                .unwrap_err()
+                .to_string(),
+            "Note not found"
+        );
+        assert_eq!(
+            s.move_note(a, Uuid::new_v4(), None)
+                .unwrap_err()
+                .to_string(),
+            "Section not found"
+        );
+        assert_eq!(
+            s.move_note(a, first, Some(x)).unwrap_err().to_string(),
+            "Target note is not in that section"
+        );
+        assert_eq!(
+            s.move_note(a, first, Some(Uuid::new_v4()))
+                .unwrap_err()
+                .to_string(),
+            "Target note is not in that section"
+        );
+        assert_eq!(second, s.data.sections[1].id);
+        assert_eq!(before, fs::read(s.directory.join("notes.json")).unwrap());
+        assert_eq!(section_note_texts(&s.data, first), ["A"]);
+    }
+    #[test]
+    fn move_note_before_self_is_noop_and_backup_keeps_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let b = s.add("B".into(), "".into(), vec![]).unwrap();
+        s.move_note(b, first, Some(b)).unwrap();
+        assert_eq!(section_note_texts(&s.data, first), ["A", "B"]);
+        s.move_note(b, first, Some(a)).unwrap();
+        let backup = dir.path().join("backup.json");
+        s.export(&backup).unwrap();
+        let mut restored = Store::open(dir.path().join("restored")).unwrap();
+        restored.import(&backup).unwrap();
+        assert_eq!(
+            section_note_texts(&restored.data, restored.data.sections[0].id),
+            ["B", "A"]
+        );
     }
     #[test]
     fn complete_move_and_section_survive_restart() {

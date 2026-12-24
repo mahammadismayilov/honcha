@@ -408,6 +408,25 @@ struct State {
     sketch: Sketch,
     settings_tab: SettingsTab,
     settings_notice: String,
+    note_rects: HashMap<Uuid, [f32; 4]>,
+    section_rects: HashMap<Uuid, [f32; 4]>,
+    note_drag: Option<NoteDrag>,
+}
+
+/// One in-progress note-card drag (primary button only).
+struct NoteDrag {
+    id: Uuid,
+    start_pointer: (f32, f32),
+    #[allow(dead_code)]
+    pointer: (f32, f32),
+    active: bool,
+    target: Option<DropTarget>,
+}
+
+#[derive(Clone, Copy)]
+struct DropTarget {
+    section_id: Uuid,
+    before: Option<Uuid>,
 }
 
 const RELEASES_LATEST_URL: &str =
@@ -537,6 +556,9 @@ fn init() -> State {
         sketch,
         settings_tab: SettingsTab::General,
         settings_notice: String::new(),
+        note_rects: HashMap::new(),
+        section_rects: HashMap::new(),
+        note_drag: None,
     }
 }
 
@@ -572,6 +594,35 @@ impl State {
             }
         }
         grouped
+    }
+
+    /// Drop target for a drag pointer at window `pointer_y`: the section
+    /// whose header band contains the pointer, and the first visible note in
+    /// it whose midpoint is below the pointer (None appends to that section).
+    fn drop_target_at(&self, pointer_y: f32) -> Option<DropTarget> {
+        let mut section_id = None;
+        for section in &self.store.data.sections {
+            let Some(rect) = self.section_rects.get(&section.id) else {
+                continue;
+            };
+            if pointer_y < rect[1] {
+                if section_id.is_none() {
+                    section_id = Some(section.id);
+                }
+                break;
+            }
+            section_id = Some(section.id);
+        }
+        let section_id = section_id?;
+        let visible = self.visible();
+        let before = visible.get(&section_id).and_then(|indices| {
+            indices.iter().find_map(|&index| {
+                let note = &self.store.data.notes[index];
+                let rect = self.note_rects.get(&note.id)?;
+                (rect[1] + rect[3] / 2.0 > pointer_y).then_some(note.id)
+            })
+        });
+        Some(DropTarget { section_id, before })
     }
 
     fn report(&mut self, result: anyhow::Result<()>, success: &str) {
@@ -1582,7 +1633,15 @@ fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
 // Notes
 // ---------------------------------------------------------------------------
 
-fn note_card(note: &Note, selected: bool, collapsed: bool, animations: bool, entered: bool) -> El {
+fn note_card(
+    note: &Note,
+    selected: bool,
+    collapsed: bool,
+    animations: bool,
+    entered: bool,
+    dragging: bool,
+    drop_highlight: bool,
+) -> El {
     let id = note.id;
     let done = note.done;
     let check = el()
@@ -1665,12 +1724,18 @@ fn note_card(note: &Note, selected: bool, collapsed: bool, animations: bool, ent
         .radius(WINDOW_RADIUS)
         .border(
             2.0,
-            if selected {
+            if selected || drop_highlight {
                 c(ACCENT)
             } else {
                 Color::TRANSPARENT
             },
         )
+        .opacity(if dragging { 0.55 } else { 1.0 })
+        .cursor(if dragging {
+            Cursor::Grabbing
+        } else {
+            Cursor::Grab
+        })
         .fill(c(CARD))
         .px(12.0)
         .py(9.0)
@@ -1693,6 +1758,61 @@ fn note_card(note: &Note, selected: bool, collapsed: bool, animations: bool, ent
             }
             tx.focus("root", false);
             open_note_menu(s, id, press, tx);
+        })
+        .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+            s.note_rects.insert(id, rect);
+            tx.live_only();
+        })
+        .on_drag(move |s: &mut State, d, tx: &mut Tx| {
+            if tx.button() != PointerButton::Primary {
+                return;
+            }
+            match d.phase {
+                Phase::Down => {
+                    if let Some(rect) = s.note_rects.get(&id).copied() {
+                        let start = (rect[0] + d.start_x, rect[1] + d.start_y);
+                        s.note_drag = Some(NoteDrag {
+                            id,
+                            start_pointer: start,
+                            pointer: start,
+                            active: false,
+                            target: None,
+                        });
+                    }
+                }
+                Phase::Move => {
+                    let Some(start) = s.note_drag.as_ref().map(|drag| drag.start_pointer) else {
+                        return;
+                    };
+                    let pointer = (start.0 + d.dx, start.1 + d.dy);
+                    let active = (d.dx * d.dx + d.dy * d.dy).sqrt() > 6.0;
+                    let target = if active {
+                        s.drop_target_at(pointer.1)
+                    } else {
+                        None
+                    };
+                    if let Some(drag) = s.note_drag.as_mut() {
+                        drag.pointer = pointer;
+                        drag.active = active;
+                        drag.target = target;
+                    }
+                }
+                Phase::Up => {
+                    let drag = s.note_drag.take();
+                    if d.cancelled() {
+                        return;
+                    }
+                    if let Some(drag) = drag
+                        && drag.active
+                        && let Some(target) = drag.target
+                    {
+                        match s.store.move_note(drag.id, target.section_id, target.before) {
+                            Ok(()) => s.status = "Note moved.".into(),
+                            Err(e) => s.status = e.to_string(),
+                        }
+                    }
+                }
+            }
         });
     if animations {
         // Selection border fade + collapse layout springs (GPUI Motion).
@@ -2981,6 +3101,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         notes = notes.child(
             row()
                 .key(format!("section/{}", section.id))
+                .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                    s.section_rects.insert(section_id, rect);
+                    tx.live_only();
+                })
                 .w_full()
                 .px(8.0)
                 .gap(8.0)
@@ -3004,14 +3128,29 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(el().grow(1.0).h(1.0).fill(c(LINE))),
         );
         if let Some(indices) = visible.get(&section.id) {
+            let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
             for &index in indices {
                 let note = &s.store.data.notes[index];
+                let drag = s.note_drag.as_ref().filter(|d| d.active);
+                let dragging = drag.is_some_and(|d| d.id == note.id);
+                let drop_highlight = drag.is_some_and(|d| match d.target {
+                    Some(target) => {
+                        target.before == Some(note.id)
+                            || (target.before.is_none()
+                                && target.section_id == section.id
+                                && last_note_id == Some(note.id)
+                                && note.id != d.id)
+                    }
+                    None => false,
+                });
                 notes = notes.child(note_card(
                     note,
                     s.selected.contains(&note.id),
                     s.collapsed.contains(&note.id),
                     s.animations,
                     s.entered.contains(&note.id),
+                    dragging,
+                    drop_highlight,
                 ));
             }
         }
@@ -3477,6 +3616,9 @@ mod tests {
             sketch: Sketch::default(),
             settings_tab: SettingsTab::General,
             settings_notice: String::new(),
+            note_rects: HashMap::new(),
+            section_rects: HashMap::new(),
+            note_drag: None,
         }
     }
 
