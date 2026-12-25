@@ -2,15 +2,21 @@ name: Windows native build
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 jobs:
   windows:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Install pinned Rust toolchain
         shell: pwsh
         run: rustup show
@@ -27,3 +33,28 @@ jobs:
             dist/OpenCopper-windows-x64.zip
             dist/OpenCopper-Setup-*.exe
           if-no-files-found: error
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
+          $tag = "${{ github.ref_name }}"
+          if ($tag -ne "v$version") { throw "Tag $tag does not match Cargo.toml version $version." }
+          $zipHash = (Get-FileHash dist\OpenCopper-windows-x64.zip -Algorithm SHA256).Hash
+          $prev = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          $range = if ($prev) { "$prev..$tag" } else { $tag }
+          $commits = (git log --no-merges --pretty=format:'- %s' $range) -join "`n"
+          $notes = @"
+          OpenCopper $version
+
+          $commits
+
+          - Asset: OpenCopper-Setup-$version.exe (custom Rune installer, --auto silent upgrade)
+          - Asset: OpenCopper-windows-x64.zip (portable, SHA256 $zipHash)
+
+          On earlier versions: click the Update pill or run the $version installer to upgrade in place.
+          "@
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+          gh release create $tag dist\OpenCopper-Setup-$version.exe dist\OpenCopper-windows-x64.zip --title "OpenCopper $version" --notes-file release-notes.md --verify-tag
