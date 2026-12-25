@@ -89,6 +89,8 @@ Requirements: [Rust](https://rustup.rs) and Visual Studio Build Tools with **Des
 
 The script activates MSVC tooling, runs tests, builds the release executable, validates the embedded Common Controls v6 manifest with `mt.exe`, builds the custom Rune installer, creates the portable ZIP, and extracts the package for a headless first-render check.
 
+Releases are built by GitHub Actions: bump the version in `Cargo.toml` and the README links, merge to `main`, then push the matching tag (for example `v0.4.1`). The Windows workflow runs the same script, verifies the tag matches `Cargo.toml`, and publishes a GitHub release with the installer and portable ZIP. Main and PR pushes only upload workflow artifacts.
+
 For development, run the app from a checkout:
 
 ```powershell
