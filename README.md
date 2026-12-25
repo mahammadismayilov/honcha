@@ -18,8 +18,9 @@
 </div>
 
 <p align="center">
-  <img src="docs/demo.gif" alt="Honcha demo: write a note, save it, then search your notes" width="400">
+  <img src="docs/demo.gif" alt="Honcha demo: type a prompt, save it, search, and switch sections" width="400">
 </p>
+<p align="center"><a href="docs/demo.mp4">Watch the 1080x1920 60fps demo (16s)</a></p>
 
 ## Why Honcha
 
