@@ -24,10 +24,11 @@
 ## Why OpenCopper
 
 - **Capture from anywhere.** `Ctrl+Shift+Space` or double-tap Left Shift captures selected text from another app without stealing focus. Windows UI Automation is tried first, with a clipboard fallback that restores your original clipboard.
-- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, and a built-in sketch pad with pen, line, arrow, box, circle, text labels, and an eraser. Drag notes to reorder them within a section or move them into another section. Right-click a note to complete, expand, edit, merge, move, or delete it. Paste images or drop files into the composer to attach them, with thumbnails for pictures, and drag a saved attachment out of the window to reuse the file elsewhere.
-- **Reuse and send.** Multi-select notes, copy them as Markdown, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
-- **Find and switch fast.** `Ctrl+F` searches notes, sources, and attachment names. `Ctrl+K` opens a section switcher; saving `# Name` alone creates that section. Remap global shortcuts and double-tap timing in Settings.
-- **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with JSON backup and restore that includes attachments.
+- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, an in-app image lightbox, and a built-in sketch pad with vector tool icons (pen, line, arrow, box, circle, text labels, eraser), stroke weights, dot grid, and screenshot/screen-snip background annotation. Drag notes to reorder within a section or across sections. Paste images or drop files into the composer with compact attachment rows, thumbnails for pictures, and attachment drag-out.
+- **Reuse and send.** Multi-select notes, copy them as Markdown or `@file` attachment paths, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
+- **Keyboard-first & adaptive theme.** Navigate notes with `Up`/`Down`, toggle done with `Space`, edit with `E`, delete with `Del`, jump sections with `Ctrl+1..9` or the frosted glass `Ctrl+K` switcher, and switch between System, Light, and Dark liquid-glass themes in Settings.
+- **Local CLI & MCP server.** Run `opencopper-cli mcp` over stdio to let local AI coding agents read, search, add, complete, or move notes in your backlog directly, with live sync into the open desktop window and zero cloud services.
+- **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with cross-process locking and JSON backup/restore including attachments.
 - **Native, not wrapped.** One self-contained executable built with Rust and Rune on wgpu/Direct3D 12, with Win32 window, taskbar, tray, and capture integration.
 
 ## Screenshots
@@ -61,7 +62,8 @@ Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direc
 | Show or hide notes | `Ctrl+Alt+Space`, double-tap Right Shift, or tray icon |
 | New note | `Ctrl+N` |
 | Search notes | `Ctrl+F` |
-| Switch section | `Ctrl+K` |
+| Switch section | `Ctrl+K` or `Ctrl+1..9` |
+| Navigate / triage notes | `Up` / `Down`, `Space` (done), `E` (edit), `Del` |
 | Save draft / send selection | `Ctrl+Enter` |
 | Copy selected notes | `Ctrl+C` |
 | Merge selected notes | `Ctrl+M` |

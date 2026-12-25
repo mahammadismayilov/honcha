@@ -1,27 +1,17 @@
 //! Adaptive light and dark theme palette tokens for OpenCopper.
 
+pub use opencopper::model::ThemeMode as ThemeChoice;
 use rune::Color;
 
 fn hex(s: &str) -> Color {
     rune::color::hex(s).expect("static hex colour")
 }
 
-/// User-selected appearance mode. Wave 2 persists this on `Store.data.settings.theme`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ThemeChoice {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-impl ThemeChoice {
-    pub fn is_dark(self, system_dark: bool) -> bool {
-        match self {
-            Self::System => system_dark,
-            Self::Light => false,
-            Self::Dark => true,
-        }
+pub fn is_dark(choice: ThemeChoice, system_dark: bool) -> bool {
+    match choice {
+        ThemeChoice::System => system_dark,
+        ThemeChoice::Light => false,
+        ThemeChoice::Dark => true,
     }
 }
 
@@ -80,7 +70,7 @@ pub struct Palette {
 
 impl Palette {
     pub fn for_theme(choice: ThemeChoice, system_dark: bool) -> Self {
-        if choice.is_dark(system_dark) {
+        if is_dark(choice, system_dark) {
             Self::dark()
         } else {
             Self::light()

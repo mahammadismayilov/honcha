@@ -28,7 +28,7 @@ pub fn default_data_dir() -> PathBuf {
     {
         return PathBuf::from(value);
     }
-    directories::ProjectDirs::from("", "OpenCopper", "OpenCopper")
+    directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper")
         .map(|d| d.data_local_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("data"))
 }

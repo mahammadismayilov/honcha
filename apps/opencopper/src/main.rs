@@ -24,8 +24,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use opencopper::{
-    model::{Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store},
-    native::{Native, NativeEvent, WindowAction},
+    model::{
+        Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store,
+        default_data_dir,
+    },
+    native::{Native, NativeEvent, SnipImage, WindowAction},
     version::is_newer_version,
 };
 use rune::raw_window_handle::RawWindowHandle;
@@ -43,7 +46,7 @@ mod gfx;
 mod theme;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use theme::{Palette, ThemeChoice};
 use uuid::Uuid;
@@ -849,6 +852,8 @@ struct State {
     sketch_window_open: bool,
     theme_choice: ThemeChoice,
     system_dark: bool,
+    last_reload_check: Instant,
+    last_theme_check: Instant,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
@@ -972,12 +977,7 @@ fn headless() -> bool {
 }
 
 fn data_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("OPENCOPPER_DATA_DIR") {
-        return PathBuf::from(dir);
-    }
-    directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper")
-        .map(|p| p.data_local_dir().to_owned())
-        .expect("No local data directory")
+    default_data_dir()
 }
 
 fn edit_with_caret_end(text: String) -> TextEdit {
@@ -1004,6 +1004,13 @@ fn init() -> State {
         Some(native)
     };
     let sketch = load_sketch(&store.directory);
+    let theme_choice = store.data.settings.theme;
+    let system_dark = if headless() {
+        false
+    } else {
+        Native::system_dark_mode()
+    };
+    let now = Instant::now();
     State {
         store,
         native,
@@ -1013,8 +1020,10 @@ fn init() -> State {
         settings_window: None,
         sketch_window: None,
         sketch_window_open: false,
-        theme_choice: ThemeChoice::System,
-        system_dark: false,
+        theme_choice,
+        system_dark,
+        last_reload_check: now,
+        last_theme_check: now,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
@@ -1287,13 +1296,98 @@ impl State {
         self.status = msg;
     }
 
-    /// Wave 2 integration hook for reloading store changes written by CLI/MCP.
-    #[allow(dead_code)]
-    fn reload_if_changed(&mut self) {}
+    /// Reload external `notes.json` updates (for example from `opencopper-cli`
+    /// or its local MCP server) and reconcile UI state without disrupting an
+    /// active drag gesture.
+    fn reload_if_changed(&mut self) -> bool {
+        if self.note_drag.is_some() {
+            return false;
+        }
+        match self.store.reload_if_changed() {
+            Ok(true) => {
+                self.theme_choice = self.store.data.settings.theme;
+                let live_notes: HashSet<Uuid> =
+                    self.store.data.notes.iter().map(|n| n.id).collect();
+                self.selected.retain(|id| live_notes.contains(id));
+                self.collapsed.retain(|id| live_notes.contains(id));
+                self.entered.retain(|id| live_notes.contains(id));
+                if let Some(edit_id) = self.editing
+                    && !live_notes.contains(&edit_id)
+                {
+                    self.editing = None;
+                }
+                if let Some(lb) = &self.lightbox {
+                    let exists = self
+                        .store
+                        .data
+                        .notes
+                        .iter()
+                        .flat_map(|n| n.attachments.iter())
+                        .chain(self.pending.iter())
+                        .any(|a| a.id == lb.id);
+                    if !exists {
+                        self.lightbox = None;
+                    }
+                }
+                self.prune_attachment_previews();
+                true
+            }
+            _ => false,
+        }
+    }
 
-    /// Wave 2 integration hook for interactive screen-region snipping.
+    /// Launch the Win32 frozen-screen region snip overlay on a worker thread,
+    /// hiding OpenCopper briefly so it does not obscure the target region,
+    /// then load the snipped PNG onto the Sketch canvas background.
     fn trigger_screen_snip(&mut self) {
-        self.set_status("Screen snip ready to wire.");
+        static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
+        let Some(handle) = self.app_handle.clone() else {
+            self.set_status("Screen snip requires a desktop session.");
+            return;
+        };
+        if SNIP_ACTIVE.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(native) = &self.native {
+            native.hide();
+        }
+        struct SnipGuard;
+        impl Drop for SnipGuard {
+            fn drop(&mut self) {
+                SNIP_ACTIVE.store(false, Ordering::SeqCst);
+            }
+        }
+        let spawned = rune::task::spawn("opencopper-snip", move || {
+            let _guard = SnipGuard;
+            // Let the hide transition finish so the window is not in the capture.
+            std::thread::sleep(Duration::from_millis(140));
+            let outcome: Result<Option<Vec<u8>>, String> = match Native::snip_region() {
+                Ok(Some(snip)) => encode_snip_png(&snip).map(Some).map_err(|e| e.to_string()),
+                Ok(None) => Ok(None),
+                Err(e) => Err(e.to_string()),
+            };
+            handle.update(move |s: &mut State, _tx: &mut Tx| {
+                if let Some(native) = &s.native {
+                    native.show();
+                }
+                match outcome {
+                    Ok(Some(png)) => {
+                        if let Err(e) = s.set_sketch_background_png(png) {
+                            s.set_status(e.to_string());
+                        }
+                    }
+                    Ok(None) => s.set_status("Snip cancelled."),
+                    Err(e) => s.set_status(e),
+                }
+            });
+        });
+        if spawned.is_err() {
+            SNIP_ACTIVE.store(false, Ordering::SeqCst);
+            if let Some(native) = &self.native {
+                native.show();
+            }
+            self.set_status("Could not start screen snip.");
+        }
     }
 
     /// Load a PNG image onto the sketch canvas background (letterboxed to 960x640).
@@ -2324,20 +2418,45 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
-/// Drains the same `NativeEvent` channel the GPUI app polls every 100 ms and
-/// auto-dismisses expired transient status toasts.
+/// Encode a raw RGBA `SnipImage` from `Native::snip_region()` into PNG bytes.
+fn encode_snip_png(snip: &SnipImage) -> anyhow::Result<Vec<u8>> {
+    let img = image::RgbaImage::from_raw(snip.width, snip.height, snip.rgba.clone())
+        .ok_or_else(|| anyhow::anyhow!("Invalid snip image buffer"))?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)?;
+    Ok(png)
+}
+
+/// Drains the same `NativeEvent` channel the GPUI app polls every 100 ms,
+/// auto-dismisses expired transient status toasts, picks up external CLI/MCP
+/// note changes, and tracks live Windows Light/Dark mode switches.
 fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
     let mut changed = false;
+    let now = Instant::now();
     if let Some(expires) = s.status_expires
-        && Instant::now() >= expires
+        && now >= expires
     {
         s.status.clear();
         s.status_expires = None;
         changed = true;
     }
+    if now.duration_since(s.last_reload_check) >= Duration::from_millis(500) {
+        s.last_reload_check = now;
+        if s.reload_if_changed() {
+            changed = true;
+        }
+    }
     let Some(native) = &s.native else {
         return changed;
     };
+    if now.duration_since(s.last_theme_check) >= Duration::from_secs(2) {
+        s.last_theme_check = now;
+        let dark = Native::system_dark_mode();
+        if dark != s.system_dark {
+            s.system_dark = dark;
+            changed = true;
+        }
+    }
     let mut pending_status: Option<String> = None;
     let mut pending_error: Option<String> = None;
     while let Ok(event) = native.events.try_recv() {
@@ -3154,7 +3273,16 @@ fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, anima
                 .size(18.0, 18.0)
                 .radius(9.0)
                 .fill(c(color))
-                .border(2.0, if active { p.accent } else { Color::TRANSPARENT })
+                .border(
+                    if active { 2.0 } else { 1.0 },
+                    if active {
+                        p.accent
+                    } else if p.is_dark {
+                        p.window_border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
                 .on_press(move |s: &mut State| s.sketch.color = hex),
         );
     }
@@ -3954,8 +4082,17 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             )
             .hover_fill(p.settings_seg_hover)
             .on_press(move |s: &mut State| {
-                s.theme_choice = choice;
-                s.settings_notice = format!("Appearance: {label}.");
+                let result = s.store.change(|d| {
+                    d.settings.theme = choice;
+                    Ok(())
+                });
+                if result.is_ok() {
+                    s.theme_choice = choice;
+                    s.settings_notice = format!("Appearance: {label}.");
+                } else {
+                    s.report(result, "");
+                    s.settings_notice = s.status.clone();
+                }
             })
             .child(
                 text(label)
@@ -4170,6 +4307,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                             ) {
                                                 let r = s.store.import(&path);
                                                 if r.is_ok() {
+                                                    s.theme_choice = s.store.data.settings.theme;
                                                     s.attachment_previews.borrow_mut().clear();
                                                     if let Some(native) = &s.native {
                                                         native.gestures(&s.store.data.settings);
@@ -5678,6 +5816,8 @@ mod tests {
             sketch_window_open: false,
             theme_choice: ThemeChoice::System,
             system_dark: false,
+            last_reload_check: Instant::now(),
+            last_theme_check: Instant::now(),
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
@@ -6355,10 +6495,10 @@ mod tests {
 
     #[test]
     fn theme_choice_resolves_light_and_dark_palettes() {
-        assert!(!ThemeChoice::System.is_dark(false));
-        assert!(ThemeChoice::System.is_dark(true));
-        assert!(!ThemeChoice::Light.is_dark(true));
-        assert!(ThemeChoice::Dark.is_dark(false));
+        assert!(!theme::is_dark(ThemeChoice::System, false));
+        assert!(theme::is_dark(ThemeChoice::System, true));
+        assert!(!theme::is_dark(ThemeChoice::Light, true));
+        assert!(theme::is_dark(ThemeChoice::Dark, false));
 
         let light = Palette::for_theme(ThemeChoice::Light, false);
         let dark = Palette::for_theme(ThemeChoice::Dark, false);
@@ -6367,6 +6507,60 @@ mod tests {
         assert_ne!(light.bg, dark.bg);
         assert_ne!(light.card, dark.card);
         assert_ne!(light.ink, dark.ink);
+    }
+
+    #[test]
+    fn theme_mode_persists_and_reloads_from_external_store() {
+        let mut s = test_state();
+        let initial_id = s.store.data.notes[0].id;
+        s.selected.insert(initial_id);
+
+        // Simulate CLI/MCP modifying the same data dir externally.
+        let mut external = Store::open(s.store.directory.clone()).unwrap();
+        external
+            .change(|d| {
+                d.settings.theme = ThemeChoice::Dark;
+                Ok(())
+            })
+            .unwrap();
+        let added = external
+            .add("Added via MCP".into(), "MCP".into(), vec![])
+            .unwrap();
+        external.delete_note(initial_id).unwrap();
+
+        assert!(
+            s.reload_if_changed(),
+            "external write should trigger reload"
+        );
+        assert_eq!(s.theme_choice, ThemeChoice::Dark);
+        assert!(s.store.data.notes.iter().any(|n| n.id == added));
+        assert!(
+            !s.selected.contains(&initial_id),
+            "deleted note id should be pruned from selection"
+        );
+        // Second check without new writes is a fast no-op.
+        assert!(!s.reload_if_changed());
+    }
+
+    #[test]
+    fn encode_snip_png_loads_onto_sketch_background() {
+        let snip = SnipImage {
+            width: 8,
+            height: 6,
+            rgba: [40, 180, 90, 255].repeat(8 * 6),
+        };
+        let png = encode_snip_png(&snip).unwrap();
+        let mut s = test_state();
+        s.set_sketch_background_png(png).unwrap();
+        assert!(s.drawing_open);
+        assert!(s.sketch.has_background());
+        let out = s.sketch.raster();
+        assert_eq!(out.dimensions(), (960, 640));
+        let center = out.get_pixel(480, 320).0;
+        assert!(
+            center[1] > 150 && center[0] < 80,
+            "expected green snipped background at center, got {center:?}"
+        );
     }
 
     #[test]
