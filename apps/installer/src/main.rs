@@ -20,6 +20,10 @@ static PAYLOAD_EXE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/payload/OpenCopper.exe"
 ));
+static PAYLOAD_CLI_EXE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/payload/opencopper-cli.exe"
+));
 static README_TEXT: &str = include_str!("../../../README.md");
 static LICENSE_TEXT: &str = include_str!("../../../LICENSE");
 static THIRD_PARTY_TEXT: &str = include_str!("../../../THIRD_PARTY.md");
@@ -318,6 +322,8 @@ fn run_install_steps(
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {dir:?}: {e}"))?;
     write_with_retry(&dir.join("OpenCopper.exe"), PAYLOAD_EXE)
         .map_err(|e| format!("Could not write OpenCopper.exe: {e}"))?;
+    write_with_retry(&dir.join("opencopper-cli.exe"), PAYLOAD_CLI_EXE)
+        .map_err(|e| format!("Could not write opencopper-cli.exe: {e}"))?;
     report(0, StepState::Done);
 
     report(1, StepState::Active);
@@ -378,7 +384,13 @@ fn run_uninstall_steps(
 
 fn remove_installed_files(dir: &Path) {
     let setup_exe = dir.join("OpenCopper-Setup.exe");
-    for name in ["OpenCopper.exe", "README.md", "LICENSE", "THIRD_PARTY.md"] {
+    for name in [
+        "OpenCopper.exe",
+        "opencopper-cli.exe",
+        "README.md",
+        "LICENSE",
+        "THIRD_PARTY.md",
+    ] {
         let _ = std::fs::remove_file(dir.join(name));
     }
     let _ = std::fs::remove_dir_all(dir.join("LICENSES"));

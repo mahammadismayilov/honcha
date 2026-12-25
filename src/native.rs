@@ -76,7 +76,17 @@ impl Native {
         #[cfg(windows)]
         windows_impl::hide();
     }
+    /// Hides the main window without spawning focus-return to the previous app
+    /// (used right before showing our own topmost screen-snip overlay).
+    pub fn hide_silent(&self) {
+        #[cfg(windows)]
+        windows_impl::hide_silent();
+    }
     pub fn show(&self) {
+        #[cfg(windows)]
+        windows_impl::show();
+    }
+    pub fn show_current() {
         #[cfg(windows)]
         windows_impl::show();
     }
@@ -1437,6 +1447,9 @@ mod windows_impl {
     }
     pub fn hide() {
         panel::hide(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
+    pub fn hide_silent() {
+        panel::hide_silent(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
     }
     pub fn show() {
         panel::show(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));

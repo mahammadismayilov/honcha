@@ -116,21 +116,43 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             let mut section: Option<String> = None;
             let mut source: Option<String> = None;
             let mut as_json = false;
+            let mut stop_flags = false;
             let mut iter = tail.into_iter();
             while let Some(arg) = iter.next() {
-                match arg {
-                    "--section" => section = Some(next_value(&mut iter, "--section")?.to_owned()),
-                    "--source" => source = Some(next_value(&mut iter, "--source")?.to_owned()),
-                    "--json" => as_json = true,
-                    s if s.starts_with("--section=") => {
-                        section = Some(s["--section=".len()..].to_owned());
+                if !stop_flags {
+                    match arg {
+                        "--" => {
+                            stop_flags = true;
+                            continue;
+                        }
+                        "--section" => {
+                            section = Some(next_value(&mut iter, "--section")?.to_owned());
+                            continue;
+                        }
+                        "--source" => {
+                            source = Some(next_value(&mut iter, "--source")?.to_owned());
+                            continue;
+                        }
+                        "--json" => {
+                            as_json = true;
+                            continue;
+                        }
+                        s if s.starts_with("--section=") => {
+                            section = Some(s["--section=".len()..].to_owned());
+                            continue;
+                        }
+                        s if s.starts_with("--source=") => {
+                            source = Some(s["--source=".len()..].to_owned());
+                            continue;
+                        }
+                        s if s.starts_with('-') => bail!("Unknown option: {s}"),
+                        _ => {}
                     }
-                    s if s.starts_with("--source=") => {
-                        source = Some(s["--source=".len()..].to_owned());
-                    }
-                    s if s.starts_with('-') => bail!("Unknown option: {s}"),
-                    s if text.is_none() => text = Some(s.to_owned()),
-                    s => bail!("Unexpected argument: {s}"),
+                }
+                if text.is_none() {
+                    text = Some(arg.to_owned());
+                } else {
+                    bail!("Unexpected argument: {arg}");
                 }
             }
             let text = text.ok_or_else(|| anyhow::anyhow!("Usage: opencopper-cli add <text>"))?;
@@ -235,13 +257,30 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             let mut query: Option<String> = None;
             let mut include_done = false;
             let mut as_json = false;
+            let mut stop_flags = false;
             for arg in tail {
-                match arg {
-                    "--all" => include_done = true,
-                    "--json" => as_json = true,
-                    s if s.starts_with('-') => bail!("Unknown option: {s}"),
-                    s if query.is_none() => query = Some(s.to_owned()),
-                    s => bail!("Unexpected argument: {s}"),
+                if !stop_flags {
+                    match arg {
+                        "--" => {
+                            stop_flags = true;
+                            continue;
+                        }
+                        "--all" => {
+                            include_done = true;
+                            continue;
+                        }
+                        "--json" => {
+                            as_json = true;
+                            continue;
+                        }
+                        s if s.starts_with('-') => bail!("Unknown option: {s}"),
+                        _ => {}
+                    }
+                }
+                if query.is_none() {
+                    query = Some(arg.to_owned());
+                } else {
+                    bail!("Unexpected argument: {arg}");
                 }
             }
             let query =
@@ -272,13 +311,30 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             let mut id_arg: Option<String> = None;
             let mut undo = false;
             let mut as_json = false;
+            let mut stop_flags = false;
             for arg in tail {
-                match arg {
-                    "--undo" => undo = true,
-                    "--json" => as_json = true,
-                    s if s.starts_with('-') => bail!("Unknown option: {s}"),
-                    s if id_arg.is_none() => id_arg = Some(s.to_owned()),
-                    s => bail!("Unexpected argument: {s}"),
+                if !stop_flags {
+                    match arg {
+                        "--" => {
+                            stop_flags = true;
+                            continue;
+                        }
+                        "--undo" => {
+                            undo = true;
+                            continue;
+                        }
+                        "--json" => {
+                            as_json = true;
+                            continue;
+                        }
+                        s if s.starts_with('-') => bail!("Unknown option: {s}"),
+                        _ => {}
+                    }
+                }
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else {
+                    bail!("Unexpected argument: {arg}");
                 }
             }
             let id_arg =
@@ -299,12 +355,26 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
         "delete" => {
             let mut id_arg: Option<String> = None;
             let mut as_json = false;
+            let mut stop_flags = false;
             for arg in tail {
-                match arg {
-                    "--json" => as_json = true,
-                    s if s.starts_with('-') => bail!("Unknown option: {s}"),
-                    s if id_arg.is_none() => id_arg = Some(s.to_owned()),
-                    s => bail!("Unexpected argument: {s}"),
+                if !stop_flags {
+                    match arg {
+                        "--" => {
+                            stop_flags = true;
+                            continue;
+                        }
+                        "--json" => {
+                            as_json = true;
+                            continue;
+                        }
+                        s if s.starts_with('-') => bail!("Unknown option: {s}"),
+                        _ => {}
+                    }
+                }
+                if id_arg.is_none() {
+                    id_arg = Some(arg.to_owned());
+                } else {
+                    bail!("Unexpected argument: {arg}");
                 }
             }
             let id_arg = id_arg
@@ -417,6 +487,16 @@ mod tests {
 
         let empty_out = exec(dir.path(), &["list"]);
         assert_eq!(empty_out.trim(), "No notes.");
+
+        // `--` stops option parsing so notes starting with '-' succeed.
+        let dash: Value =
+            serde_json::from_str(&exec(dir.path(), &["add", "--json", "--", "- bullet item"]))
+                .unwrap();
+        assert!(dash["id"].as_str().is_some());
+        let found: Value =
+            serde_json::from_str(&exec(dir.path(), &["search", "--json", "--", "- bullet"]))
+                .unwrap();
+        assert_eq!(found.as_array().unwrap().len(), 1);
     }
 
     #[test]

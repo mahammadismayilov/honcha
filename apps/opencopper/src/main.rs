@@ -1098,20 +1098,13 @@ const THUMB_MAX_H: u32 = 240;
 const LIGHTBOX_MAX_W: u32 = 1200;
 const LIGHTBOX_MAX_H: u32 = 900;
 
-fn decode_attachment_preview_sized(
-    store: &Store,
-    cache: &ImageCache,
-    id: &str,
-    max_w: u32,
-    max_h: u32,
-) -> Option<AttachmentPreview> {
-    let path = store.attachment_path(id).ok()?;
+fn decode_bounded_image(path: &std::path::Path) -> Option<image::DynamicImage> {
     // Guard file size from metadata before reading bytes into RAM.
-    let file_len = std::fs::metadata(&path).ok()?.len();
+    let file_len = std::fs::metadata(path).ok()?.len();
     if file_len == 0 || file_len > 50 * 1024 * 1024 {
         return None;
     }
-    let bytes = std::fs::read(&path).ok()?;
+    let bytes = std::fs::read(path).ok()?;
     if bytes.is_empty() || bytes.len() as u64 > 50 * 1024 * 1024 {
         return None;
     }
@@ -1132,7 +1125,18 @@ fn decode_attachment_preview_sized(
         .with_guessed_format()
         .ok()?;
     reader.limits(limits);
-    let decoded = reader.decode().ok()?;
+    reader.decode().ok()
+}
+
+fn decode_attachment_preview_sized(
+    store: &Store,
+    cache: &ImageCache,
+    id: &str,
+    max_w: u32,
+    max_h: u32,
+) -> Option<AttachmentPreview> {
+    let path = store.attachment_path(id).ok()?;
+    let decoded = decode_bounded_image(&path)?;
     let thumb = if decoded.width() > max_w || decoded.height() > max_h {
         decoded.thumbnail(max_w, max_h)
     } else {
@@ -1337,8 +1341,9 @@ impl State {
     }
 
     /// Launch the Win32 frozen-screen region snip overlay on a worker thread,
-    /// hiding OpenCopper briefly so it does not obscure the target region,
-    /// then load the snipped PNG onto the Sketch canvas background.
+    /// silently hiding OpenCopper (and any detached sketch/settings windows)
+    /// without triggering focus-return to another app, then restore windows
+    /// and load the snipped PNG onto the Sketch canvas background.
     fn trigger_screen_snip(&mut self) {
         static SNIP_ACTIVE: AtomicBool = AtomicBool::new(false);
         let Some(handle) = self.app_handle.clone() else {
@@ -1348,26 +1353,59 @@ impl State {
         if SNIP_ACTIVE.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(native) = &self.native {
-            native.hide();
+        let was_sketch_window = self.sketch_window_open;
+        let sketch_win = self.sketch_window.clone();
+        if was_sketch_window && let Some(win) = &sketch_win {
+            win.set_concealed(true);
         }
-        struct SnipGuard;
+        let had_native = self.native.is_some();
+        if let Some(native) = &self.native {
+            native.hide_silent();
+        }
+        struct SnipGuard {
+            restored: bool,
+            had_native: bool,
+            was_sketch_window: bool,
+            sketch_win: Option<WindowHandle>,
+        }
         impl Drop for SnipGuard {
             fn drop(&mut self) {
+                if !self.restored {
+                    if self.was_sketch_window
+                        && let Some(win) = &self.sketch_win
+                    {
+                        win.set_concealed(false);
+                        win.raise();
+                    } else if self.had_native {
+                        Native::show_current();
+                    }
+                }
                 SNIP_ACTIVE.store(false, Ordering::SeqCst);
             }
         }
+        let sketch_win_worker = sketch_win.clone();
         let spawned = rune::task::spawn("opencopper-snip", move || {
-            let _guard = SnipGuard;
-            // Let the hide transition finish so the window is not in the capture.
+            let mut guard = SnipGuard {
+                restored: false,
+                had_native,
+                was_sketch_window,
+                sketch_win: sketch_win_worker,
+            };
+            // Let the hide transition finish so OpenCopper is not in the capture.
             std::thread::sleep(Duration::from_millis(140));
             let outcome: Result<Option<Vec<u8>>, String> = match Native::snip_region() {
                 Ok(Some(snip)) => encode_snip_png(&snip).map(Some).map_err(|e| e.to_string()),
                 Ok(None) => Ok(None),
                 Err(e) => Err(e.to_string()),
             };
+            let restore_sketch = guard.sketch_win.clone();
             handle.update(move |s: &mut State, _tx: &mut Tx| {
-                if let Some(native) = &s.native {
+                if was_sketch_window {
+                    if let Some(win) = &restore_sketch {
+                        win.set_concealed(false);
+                        win.raise();
+                    }
+                } else if let Some(native) = &s.native {
                     native.show();
                 }
                 match outcome {
@@ -1380,10 +1418,16 @@ impl State {
                     Err(e) => s.set_status(e),
                 }
             });
+            guard.restored = true;
         });
         if spawned.is_err() {
             SNIP_ACTIVE.store(false, Ordering::SeqCst);
-            if let Some(native) = &self.native {
+            if was_sketch_window {
+                if let Some(win) = &sketch_win {
+                    win.set_concealed(false);
+                    win.raise();
+                }
+            } else if let Some(native) = &self.native {
                 native.show();
             }
             self.set_status("Could not start screen snip.");
@@ -1402,7 +1446,9 @@ impl State {
         self.sketch.background_image = Some(frame);
         self.sketch.background_pixels = pixels;
         self.sketch.background_size = Some(src_size);
-        self.drawing_open = true;
+        if !self.sketch_window_open {
+            self.drawing_open = true;
+        }
         self.set_status("Image loaded onto sketch canvas.");
         Ok(())
     }
@@ -1483,7 +1529,7 @@ impl State {
         if self.editing != Some(id)
             && (!self.composer.text.trim().is_empty() || !self.pending.is_empty())
         {
-            self.status = "Save or clear your draft before editing another note.".into();
+            self.set_status("Save or clear your draft before editing another note.");
             return;
         }
         self.editing = Some(id);
@@ -1527,12 +1573,11 @@ impl State {
             return;
         }
         tx.copy(self.store.data.selected_text(&self.selected));
-        self.status = if self.selected.len() > 1 {
+        self.set_status(if self.selected.len() > 1 {
             "Copied as a list."
         } else {
             "Copied."
-        }
-        .into();
+        });
     }
 
     fn copy_as_list(&mut self, tx: &mut Tx) {
@@ -1546,7 +1591,7 @@ impl State {
             .collect::<Vec<_>>()
             .join("\n");
         tx.copy(text);
-        self.status = "Copied as a list.".into();
+        self.set_status("Copied as a list.");
     }
 
     fn send_notes(&mut self, tx: &mut Tx) {
@@ -1560,7 +1605,7 @@ impl State {
                 native.paste();
             }
             None => {
-                self.status = "Copied. Switch to your app and paste.".into();
+                self.set_status("Copied. Switch to your app and paste.");
             }
         }
     }
@@ -1638,12 +1683,12 @@ impl State {
                 for path in paths {
                     match s.store.attach(&path) {
                         Ok(a) => s.pending.push(a),
-                        Err(e) => s.status = e.to_string(),
+                        Err(e) => s.set_status(e.to_string()),
                     }
                 }
             }
             Ok(None) => {}
-            Err(e) => s.status = format!("File dialog unavailable: {e}"),
+            Err(e) => s.set_status(format!("File dialog unavailable: {e}")),
         });
     }
 
@@ -1669,11 +1714,11 @@ impl State {
             self.composer_open = true;
         }
         if let Some(error) = first_error {
-            self.status = error;
+            self.set_status(error);
         } else if count == 1 {
-            self.status = "Attached 1 file.".into();
+            self.set_status("Attached 1 file.");
         } else if count > 1 {
-            self.status = format!("Attached {count} files.");
+            self.set_status(format!("Attached {count} files."));
         }
         count
     }
@@ -1685,7 +1730,7 @@ impl State {
             .map_err(|e| e.to_string())?;
         self.pending.push(attachment.clone());
         self.composer_open = true;
-        self.status = "Image attached.".into();
+        self.set_status("Image attached.");
         Ok(attachment)
     }
 
@@ -1750,10 +1795,12 @@ impl State {
             Some(cache) => {
                 let image = cache.rgba(w, h, bytes);
                 tx.copy_image(&image);
-                self.status = "Sketch copied. Paste into your prompt composer.".into();
+                self.set_status("Sketch copied. Paste into your prompt composer.");
             }
             None => {
-                self.status = "Image clipboard is available on Windows. Attach the sketch to save a PNG here.".into();
+                self.set_status(
+                    "Image clipboard is available on Windows. Attach the sketch to save a PNG here.",
+                );
             }
         }
     }
@@ -1774,7 +1821,7 @@ impl State {
             Some(handle) => {
                 handle.open();
             }
-            None => self.status = "Settings unavailable.".into(),
+            None => self.set_status("Settings unavailable."),
         }
     }
 
@@ -1789,7 +1836,7 @@ impl State {
                 handle.open();
                 self.drawing_open = false;
             }
-            None => self.status = "Sketch window unavailable.".into(),
+            None => self.set_status("Sketch window unavailable."),
         }
     }
 
@@ -1923,7 +1970,7 @@ impl State {
         .unwrap_or(old);
         self.recording_chord = None;
         if new == other {
-            self.status = "That shortcut already runs the other action.".into();
+            self.set_status("That shortcut already runs the other action.");
             self.settings_notice = self.status.clone();
             return;
         }
@@ -2271,6 +2318,9 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Escape) {
         return s.escape_ladder();
     }
+    if s.lightbox.is_some() {
+        return true;
+    }
     if ev.is_command('k') {
         s.open_section_switcher();
         tx.focus("section-switch", false);
@@ -2416,6 +2466,18 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
     false
+}
+
+/// Canvas placement `(left, top, width, height)` for the 960x640 background
+/// image so it stays 1:1 aligned with `Sketch::shape()` and `to_canvas()`
+/// across arbitrary pan and zoom.
+fn sketch_bg_rect(pan: (f32, f32), zoom: f32, view_size: (f32, f32)) -> (f32, f32, f32, f32) {
+    (
+        -pan.0 * zoom * view_size.0,
+        -pan.1 * zoom * view_size.1,
+        view_size.0 * zoom,
+        view_size.1 * zoom,
+    )
 }
 
 /// Encode a raw RGBA `SnipImage` from `Native::snip_region()` into PNG bytes.
@@ -3384,11 +3446,11 @@ fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, anima
         .clip_rounded(WINDOW_RADIUS)
         .fill(p.sketch_canvas_bg);
     if let Some(bg) = &s.sketch.background_pixels {
+        let (bx, by, bw, bh) = sketch_bg_rect(s.sketch.pan, s.sketch.zoom, (view_w, view_h));
         canvas_wrap = canvas_wrap.child(
             el().key("sketch-bg-layer")
-                .absolute(0.0, 0.0)
-                .w_full()
-                .h_full()
+                .absolute(bx, by)
+                .size(bw, bh)
                 .pixels_fit(bg, SurfaceFit::Fill)
                 .inert(),
         );
@@ -5492,10 +5554,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                     s.set_status("Image file not found.");
                                     return;
                                 };
-                                match std::fs::read(&path)
-                                    .ok()
-                                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
-                                {
+                                match decode_bounded_image(&path) {
                                     Some(img) => {
                                         let rgba = img.to_rgba8();
                                         let (w, h) = rgba.dimensions();
@@ -6551,8 +6610,12 @@ mod tests {
         };
         let png = encode_snip_png(&snip).unwrap();
         let mut s = test_state();
+        s.sketch_window_open = true;
         s.set_sketch_background_png(png).unwrap();
-        assert!(s.drawing_open);
+        assert!(
+            !s.drawing_open,
+            "detached sketch window should not open duplicate inline panel"
+        );
         assert!(s.sketch.has_background());
         let out = s.sketch.raster();
         assert_eq!(out.dimensions(), (960, 640));
@@ -6561,6 +6624,19 @@ mod tests {
             center[1] > 150 && center[0] < 80,
             "expected green snipped background at center, got {center:?}"
         );
+        // Verify background pan/zoom rect matches world corners (0,0) and (1,1).
+        let pan = (0.25, -0.1);
+        let zoom = 2.0;
+        let view = (400.0, 300.0);
+        let (bx, by, bw, bh) = sketch_bg_rect(pan, zoom, view);
+        let to_canvas = |pt: (f32, f32)| {
+            (
+                (pt.0 - pan.0) * zoom * view.0,
+                (pt.1 - pan.1) * zoom * view.1,
+            )
+        };
+        assert_eq!((bx, by), to_canvas((0.0, 0.0)));
+        assert_eq!((bx + bw, by + bh), to_canvas((1.0, 1.0)));
     }
 
     #[test]

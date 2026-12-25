@@ -296,7 +296,8 @@ fn opt_limit(args: &serde_json::Map<String, Value>, key: &str, default: usize) -
             let n = v
                 .as_u64()
                 .ok_or_else(|| anyhow::anyhow!("Argument '{key}' must be a positive integer"))?;
-            Ok((n as usize).clamp(1, 500))
+            ensure!(n >= 1, "Argument '{key}' must be a positive integer");
+            Ok(n.min(500) as usize)
         }
     }
 }
@@ -559,21 +560,66 @@ pub fn handle_message(store: &mut Store, line: &str) -> Option<String> {
     }
 }
 
+const MAX_MCP_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads a single newline-delimited message up to `max_bytes`. If a line
+/// exceeds `max_bytes`, drains the remainder of that line and returns
+/// `Ok(Some(Err(...)))` so memory stays bounded.
+fn read_bounded_line(
+    reader: &mut impl BufRead,
+    max_bytes: usize,
+) -> io::Result<Option<std::result::Result<String, String>>> {
+    let mut buf = Vec::new();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            if buf.is_empty() && !oversized {
+                return Ok(None);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..=pos];
+            if !oversized && buf.len() + chunk.len() <= max_bytes {
+                buf.extend_from_slice(chunk);
+            } else {
+                oversized = true;
+            }
+            let consumed = pos + 1;
+            reader.consume(consumed);
+            break;
+        }
+        let len = available.len();
+        if !oversized && buf.len() + len <= max_bytes {
+            buf.extend_from_slice(available);
+        } else {
+            oversized = true;
+        }
+        reader.consume(len);
+    }
+    if oversized {
+        return Ok(Some(Err(format!("Message exceeds {max_bytes} byte limit"))));
+    }
+    match String::from_utf8(buf) {
+        Ok(line) => Ok(Some(Ok(line))),
+        Err(e) => Ok(Some(Err(format!("Invalid UTF-8 in message: {e}")))),
+    }
+}
+
 /// Runs the local-first MCP JSON-RPC 2.0 server over stdin/stdout until EOF.
 pub fn run_stdio(data_dir: PathBuf) -> Result<()> {
     let mut store = Store::open(data_dir).context("Could not open OpenCopper store")?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let mut line = String::new();
     let mut reader = stdin.lock();
-    loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
-        if read == 0 {
-            break;
-        }
-        if let Some(response) = handle_message(&mut store, &line) {
+    while let Some(next) = read_bounded_line(&mut reader, MAX_MCP_LINE_BYTES)? {
+        let response = match next {
+            Ok(line) => handle_message(&mut store, &line),
+            Err(msg) => Some(jsonrpc_err(Value::Null, -32700, msg)),
+        };
+        if let Some(response) = response {
             out.write_all(response.as_bytes())?;
             out.write_all(b"\n")?;
             out.flush()?;
@@ -809,5 +855,21 @@ mod tests {
 
         let short_prefix = call_tool(&mut store, "complete_note", json!({ "id": "abc" }));
         assert_eq!(short_prefix["isError"], true);
+
+        let zero_limit = call_tool(&mut store, "list_notes", json!({ "limit": 0 }));
+        assert_eq!(zero_limit["isError"], true);
+
+        // Bounded line reader rejects invalid UTF-8 and oversized lines cleanly.
+        let mut bad_utf8 = std::io::Cursor::new(vec![0xff, 0xfe, b'\n', b'{', b'}', b'\n']);
+        let first = read_bounded_line(&mut bad_utf8, 1024).unwrap().unwrap();
+        assert!(first.is_err());
+        let second = read_bounded_line(&mut bad_utf8, 1024).unwrap().unwrap();
+        assert_eq!(second.unwrap(), "{}\n");
+
+        let mut huge = std::io::Cursor::new(b"123456789012345\nok\n".to_vec());
+        let over = read_bounded_line(&mut huge, 8).unwrap().unwrap();
+        assert!(over.is_err());
+        let after = read_bounded_line(&mut huge, 8).unwrap().unwrap();
+        assert_eq!(after.unwrap(), "ok\n");
     }
 }

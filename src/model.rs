@@ -511,16 +511,25 @@ impl Store {
         Ok(true)
     }
     pub fn change(&mut self, f: impl FnOnce(&mut Data) -> Result<()>) -> Result<()> {
+        self.change_if(|d| {
+            f(d)?;
+            Ok(true)
+        })
+    }
+    fn change_if(&mut self, f: impl FnOnce(&mut Data) -> Result<bool>) -> Result<()> {
         let _lock = FileLock::exclusive(&self.directory)?;
         let file = self.directory.join("notes.json");
-        let current = file_stamp(&file);
-        if current != self.stamp && current.is_some() {
+        // Unconditionally reload under the exclusive lock so same-tick,
+        // same-length external writes cannot be missed by NTFS mtime granularity.
+        if file.exists() {
             let latest = read_data(&file)?;
             self.data = latest;
-            self.stamp = current;
+            self.stamp = file_stamp(&file);
         }
         let mut next = self.data.clone();
-        f(&mut next)?;
+        if !f(&mut next)? {
+            return Ok(());
+        }
         let stamp = self.persist(&next)?;
         self.data = next;
         self.stamp = stamp;
@@ -659,61 +668,53 @@ impl Store {
         target_section: Uuid,
         before: Option<Uuid>,
     ) -> Result<()> {
-        self.reload_if_changed()?;
-        ensure!(
-            self.data.sections.iter().any(|s| s.id == target_section),
-            "Section not found"
-        );
-        let current_pos = self
-            .data
-            .notes
-            .iter()
-            .position(|n| n.id == note_id)
-            .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
-        if let Some(other) = before {
-            let target = self
-                .data
-                .notes
-                .iter()
-                .find(|n| n.id == other)
-                .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
+        self.change_if(|d| {
             ensure!(
-                target.section_id == target_section,
-                "Target note is not in that section"
+                d.sections.iter().any(|s| s.id == target_section),
+                "Section not found"
             );
-            if other == note_id {
-                return Ok(());
-            }
-        }
-        // Short-circuit semantic no-op moves so we do not rewrite notes.json
-        // or overwrite notes.json.bak with identical contents.
-        if self.data.notes[current_pos].section_id == target_section {
-            let next_in_section = self.data.notes[current_pos + 1..]
-                .iter()
-                .find(|n| n.section_id == target_section)
-                .map(|n| n.id);
-            if next_in_section == before {
-                return Ok(());
-            }
-        }
-        self.change(|d| {
-            let position = d
+            let current_pos = d
                 .notes
                 .iter()
                 .position(|n| n.id == note_id)
-                .expect("note existence checked above");
-            let mut note = d.notes.remove(position);
+                .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
+            if let Some(other) = before {
+                let target = d
+                    .notes
+                    .iter()
+                    .find(|n| n.id == other)
+                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
+                ensure!(
+                    target.section_id == target_section,
+                    "Target note is not in that section"
+                );
+                if other == note_id {
+                    return Ok(false);
+                }
+            }
+            // Short-circuit semantic no-op moves so we do not rewrite notes.json
+            // or overwrite notes.json.bak with identical contents.
+            if d.notes[current_pos].section_id == target_section {
+                let next_in_section = d.notes[current_pos + 1..]
+                    .iter()
+                    .find(|n| n.section_id == target_section)
+                    .map(|n| n.id);
+                if next_in_section == before {
+                    return Ok(false);
+                }
+            }
+            let mut note = d.notes.remove(current_pos);
             note.section_id = target_section;
             let insert_at = match before {
                 Some(other) => d
                     .notes
                     .iter()
                     .position(|n| n.id == other)
-                    .expect("target existence checked above"),
+                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?,
                 None => d.notes.len(),
             };
             d.notes.insert(insert_at, note);
-            Ok(())
+            Ok(true)
         })
     }
     pub fn attachment_path(&self, id: &str) -> Result<PathBuf> {
@@ -1306,5 +1307,24 @@ mod tests {
     fn default_data_dir_returns_non_empty_path() {
         let dir = default_data_dir();
         assert!(!dir.as_os_str().is_empty());
+    }
+    #[test]
+    fn move_note_handles_concurrent_delete_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Store::open(dir.path().into()).unwrap();
+        let sec = a.data.sections[0].id;
+        let n1 = a.add("First".into(), "".into(), vec![]).unwrap();
+        let n2 = a.add("Second".into(), "".into(), vec![]).unwrap();
+
+        let mut b = Store::open(dir.path().into()).unwrap();
+        // Store B deletes n1 externally, then Store A (with stale memory) tries to move it.
+        b.delete_note(n1).unwrap();
+        let err = a.move_note(n1, sec, Some(n2)).unwrap_err().to_string();
+        assert_eq!(err, "Note not found");
+        // Store A also survives moving a live note before a concurrently deleted target.
+        let n3 = b.add("Third".into(), "".into(), vec![]).unwrap();
+        b.delete_note(n2).unwrap();
+        let err = a.move_note(n3, sec, Some(n2)).unwrap_err().to_string();
+        assert_eq!(err, "Target note is not in that section");
     }
 }

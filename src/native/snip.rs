@@ -133,10 +133,10 @@ mod windows_snip {
                     GWLP_USERDATA, GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IDC_CROSS,
                     LoadCursorW, MSG, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
                     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetCursor, SetForegroundWindow,
-                    SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_CLOSE, WM_ERASEBKGND,
-                    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP,
-                    WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-                    WS_POPUP, WS_VISIBLE,
+                    SetWindowLongPtrW, TranslateMessage, UnregisterClassW, WM_CAPTURECHANGED,
+                    WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+                    WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN, WNDCLASSW,
+                    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
                 },
             },
         },
@@ -466,6 +466,12 @@ mod windows_snip {
             }
             WM_KEYDOWN | WM_SYSKEYDOWN => {
                 if wp.0 as u16 == VK_ESCAPE.0 {
+                    if state.dragging {
+                        unsafe {
+                            let _ = ReleaseCapture();
+                        }
+                        state.dragging = false;
+                    }
                     state.cancelled = true;
                     state.done = true;
                 }
@@ -536,7 +542,16 @@ mod windows_snip {
                 }
                 LRESULT(0)
             }
-            WM_CLOSE => {
+            WM_CAPTURECHANGED => {
+                if state.dragging {
+                    state.dragging = false;
+                    state.cancelled = true;
+                    state.done = true;
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE | WM_DESTROY => {
+                state.dragging = false;
                 state.cancelled = true;
                 state.done = true;
                 LRESULT(0)

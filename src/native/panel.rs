@@ -74,6 +74,15 @@ pub fn show(hwnd: HWND) {
         );
     }
 }
+pub fn hide_silent(hwnd: HWND) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    unsafe {
+        let _ = ShowWindowAsync(hwnd, SW_HIDE);
+    }
+}
 pub fn hide(hwnd: HWND) {
     if hwnd.0.is_null() {
         return;
