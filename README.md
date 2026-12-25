@@ -6,7 +6,7 @@
   Built in Rust with <a href="https://github.com/anomalyco/rune">Rune</a> (native GPU UI). No Electron, webview, account, or telemetry.</p>
   <p>
     <a href="https://github.com/mahammadismayilov/opencopper/releases/latest">
-      <img src="https://img.shields.io/badge/Download_for_Windows-0.3.7-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download OpenCopper 0.3.7 for Windows">
+      <img src="https://img.shields.io/badge/Download_for_Windows-0.4.0-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download OpenCopper 0.4.0 for Windows">
     </a>
   </p>
   <p>
@@ -48,9 +48,9 @@
 
 ## Install on Windows
 
-**Installer (recommended):** download [`OpenCopper-Setup-0.3.7.exe`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-Setup-0.3.7.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
+**Installer (recommended):** download [`OpenCopper-Setup-0.4.0.exe`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.4.0/OpenCopper-Setup-0.4.0.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
 
-**Portable:** download [`OpenCopper-windows-x64.zip`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-windows-x64.zip), extract it, and run `OpenCopper.exe`.
+**Portable:** download [`OpenCopper-windows-x64.zip`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.4.0/OpenCopper-windows-x64.zip), extract it, and run `OpenCopper.exe`.
 
 Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direct3D 12-capable graphics driver. The release build is self-contained: no Node, Rust, PowerShell, Cargo checkout, Windows SDK, or separate Visual C++ runtime is needed. On 0.3.6 and earlier, click the **Update** pill in the header to upgrade in place.
 
