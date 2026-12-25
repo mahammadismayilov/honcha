@@ -1,4 +1,5 @@
 use crate::{
+    glass_tuning::{GlassTuning, default_json_text, tuning_path},
     mcp::{note_json, note_matches_query, run_stdio, sections_json},
     model::{Note, Store, default_data_dir},
 };
@@ -25,6 +26,8 @@ Commands:
   done <id-prefix> [--undo] [--json]
   delete <id-prefix> [--json]
   sections [--json]
+  glass [path|show|reset|get <key>|set <key> <value>]
+                                        Live Liquid Glass tuning file for --glass-tuner
 
 Options:
   --data-dir <path>                     Override OpenCopper data directory
@@ -417,7 +420,73 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             }
             Ok(())
         }
+        "glass" => glass_command(&dir, &tail, out),
         other => bail!("Unknown command: {other}. Run with --help for usage."),
+    }
+}
+
+fn atomic_write(path: &std::path::Path, text: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    if std::fs::rename(&tmp, path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        std::fs::write(path, text)?;
+    }
+    Ok(())
+}
+
+fn glass_command(dir: &std::path::Path, tail: &[&str], out: &mut impl Write) -> Result<()> {
+    let path = tuning_path(dir);
+    let sub = tail.first().copied().unwrap_or("show");
+    let extra = |expected: usize| -> Result<()> {
+        ensure!(
+            tail.len() <= expected,
+            "Unexpected arguments for glass {sub}"
+        );
+        Ok(())
+    };
+    match sub {
+        "path" => {
+            extra(1)?;
+            writeln!(out, "{}", path.display())?;
+            Ok(())
+        }
+        "show" => {
+            extra(1)?;
+            let current = GlassTuning::load(&path).map_err(anyhow::Error::msg)?;
+            write!(out, "{}", current.to_json_text())?;
+            Ok(())
+        }
+        "reset" => {
+            extra(1)?;
+            atomic_write(&path, &default_json_text())?;
+            writeln!(out, "Reset {}", path.display())?;
+            Ok(())
+        }
+        "get" => {
+            ensure!(tail.len() == 2, "Usage: glass get <key>");
+            let current = GlassTuning::load(&path).map_err(anyhow::Error::msg)?;
+            let value = current.get_key(tail[1]).map_err(anyhow::Error::msg)?;
+            match value {
+                Value::String(text) => writeln!(out, "{text}")?,
+                other => writeln!(out, "{other}")?,
+            }
+            Ok(())
+        }
+        "set" => {
+            ensure!(tail.len() == 3, "Usage: glass set <key> <value>");
+            let mut current = GlassTuning::load(&path).map_err(anyhow::Error::msg)?;
+            current
+                .set_key(tail[1], tail[2])
+                .map_err(anyhow::Error::msg)?;
+            atomic_write(&path, &current.to_json_text())?;
+            writeln!(out, "{} = {}", tail[1], tail[2])?;
+            Ok(())
+        }
+        other => bail!("Unknown glass command \"{other}\" (use path, show, get, set, reset)"),
     }
 }
 
@@ -526,5 +595,59 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn glass_cli_edits_tuning_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = exec(dir.path(), &["glass", "path"]);
+        assert!(path.trim().ends_with("glass-tuning.json"));
+
+        assert_eq!(
+            exec(dir.path(), &["glass", "set", "dark.veil", "0.62"]).trim(),
+            "dark.veil = 0.62"
+        );
+        assert_eq!(
+            exec(dir.path(), &["glass", "get", "dark.veil"]).trim(),
+            "0.62"
+        );
+        exec(dir.path(), &["glass", "set", "dark.tint", "#112233"]);
+
+        let shown: Value = serde_json::from_str(&exec(dir.path(), &["glass", "show"])).unwrap();
+        assert_eq!(shown["dark.tint"], "#112233");
+        assert_eq!(shown["dark.rim"], 0.09);
+        assert_eq!(shown["light.tint"], "#ffffff");
+        assert_eq!(shown["light.veil"], 0.72);
+
+        let mut buf = Vec::new();
+        assert!(
+            run_with_writer(
+                vec![
+                    "--data-dir".into(),
+                    dir.path().to_string_lossy().into_owned(),
+                    "glass".into(),
+                    "set".into(),
+                    "dark.missing".into(),
+                    "1".into(),
+                ],
+                &mut buf
+            )
+            .is_err()
+        );
+
+        exec(dir.path(), &["glass", "reset"]);
+        assert_eq!(
+            exec(dir.path(), &["glass", "get", "dark.veil"]).trim(),
+            "0.55"
+        );
+
+        // Missing files read as defaults while `set` creates the data directory.
+        let fresh = tempfile::tempdir().unwrap();
+        let nested = fresh.path().join("nested");
+        assert_eq!(
+            exec(&nested, &["glass", "set", "dark.rim", "0.2"]).trim(),
+            "dark.rim = 0.2"
+        );
+        assert!(nested.join("glass-tuning.json").exists());
     }
 }

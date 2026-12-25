@@ -95,6 +95,14 @@ For development, run the app from a checkout:
 cargo run --locked
 ```
 
+### Live glass tuning (dev)
+
+```powershell
+./scripts/dev-windows.ps1
+```
+
+This builds the `release-fast` profile, launches `opencopper.exe --glass-tuner`, and creates `glass-tuning.json` in the data directory. Edit the JSON and save, or tweak it from another terminal (`opencopper-cli glass set dark.veil 0.62`, `glass show`, `glass get <key>`, `glass reset`, `glass path`). Valid edits apply in about 120 ms without restarting; invalid JSON leaves the last good values in place and shows an error toast. Pass `-DataDir <path>` to run against a separate data directory while the installed app is open. The shipped `release` profile is unaffected.
+
 Checks used in CI and locally:
 
 ```sh

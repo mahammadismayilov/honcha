@@ -21,7 +21,26 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
         mark,
         GLASS_SEARCH_DARK | GLASS_COMPOSER_DARK | GLASS_POPOVER_DARK
     );
-    let params = if is_dark {
+    let params = if let Some(tuning) = crate::tuner::current() {
+        let mode = if is_dark { &tuning.dark } else { &tuning.light };
+        let tint = mode
+            .tint_rgb()
+            .unwrap_or(if is_dark { 0x3a414b } else { 0xffffff });
+        LensParams {
+            frost: data[3],
+            veil: data[0],
+            bevel: mode.bevel,
+            depth: mode.depth,
+            dispersion: mode.dispersion,
+            magnification: mode.magnification,
+            shadow: mode.shadow,
+            rim: mode.rim,
+            light_angle: mode.light_angle,
+            tint: rgb(tint),
+            tint_amount: mode.tint_amount,
+            ..Default::default()
+        }
+    } else if is_dark {
         // Dark Liquid Glass (Apple "Regular" variant, adaptive): neutral tint
         // lifts dark chrome like toolbar pills while bright/coloured content
         // behind the glass still bleeds through, frost blurs it, and the rim

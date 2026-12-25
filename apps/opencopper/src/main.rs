@@ -24,6 +24,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use opencopper::{
+    glass_tuning::GlassTuning,
     model::{
         Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store,
         default_data_dir,
@@ -44,6 +45,7 @@ use rune_kit::{Markdown, MarkdownStyle};
 
 mod gfx;
 mod theme;
+mod tuner;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -73,6 +75,52 @@ fn glass_fill(p: &Palette, mark: u32, radius: f32, frost: f32, veil: f32) -> El 
 
 /// Shared corner radius for the floating glass search bar and composer card.
 const GLASS_PILL_RADIUS: f32 = 15.0;
+
+#[derive(Clone, Copy)]
+enum GlassSurface {
+    SectionSwitch,
+    Toast,
+    Lightbox,
+}
+
+/// Applies live glass tuning tokens (veil, frost, outline, highlight) to a
+/// palette copy. Only called while `--glass-tuner` is active.
+fn apply_glass_tuning(p: &mut Palette, tuning: &GlassTuning) {
+    let mode = if p.is_dark {
+        &tuning.dark
+    } else {
+        &tuning.light
+    };
+    p.glass_veil = mode.veil;
+    p.glass_frost = mode.frost;
+    if let Some(color) = rune::color::hex(&mode.outline) {
+        p.glass_outline = color.alpha(mode.outline_alpha);
+    }
+    if let Some(color) = rune::color::hex(&mode.highlight) {
+        p.glass_highlight = color.alpha(mode.highlight_alpha);
+    }
+}
+
+/// Frost/veil pair for a glass surface, honoring live tuning overrides.
+fn surface_glass(p: &Palette, surface: GlassSurface) -> (f32, f32) {
+    if let Some(tuning) = tuner::current() {
+        let modes = match surface {
+            GlassSurface::SectionSwitch => &tuning.section_switch,
+            GlassSurface::Toast => &tuning.toast,
+            GlassSurface::Lightbox => &tuning.lightbox,
+        };
+        let mode = if p.is_dark { &modes.dark } else { &modes.light };
+        return (mode.frost, mode.veil);
+    }
+    match (surface, p.is_dark) {
+        (GlassSurface::SectionSwitch, true) => (0.34, 0.54),
+        (GlassSurface::SectionSwitch, false) => (p.glass_frost.max(0.08), 0.82),
+        (GlassSurface::Toast, true) => (0.26, 0.58),
+        (GlassSurface::Toast, false) => (p.glass_frost.max(0.06), 0.78),
+        (GlassSurface::Lightbox, true) => (0.55, 0.88),
+        (GlassSurface::Lightbox, false) => (0.14, 0.88),
+    }
+}
 
 /// Inner 1 pt specular highlight just inside a glass pill/card's outline.
 /// Works for both full pills (`h == 2 * radius`) and variable-height rounded cards.
@@ -869,6 +917,7 @@ struct State {
     system_dark: bool,
     last_reload_check: Instant,
     last_theme_check: Instant,
+    glass_tuner: Option<tuner::Tuner>,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
@@ -1025,8 +1074,13 @@ fn init() -> State {
     } else {
         Native::system_dark_mode()
     };
+    let (glass_tuner, glass_tuner_error) = match tuner::Tuner::start(&store.directory) {
+        Some((watcher, error)) => (Some(watcher), error),
+        None => (None, None),
+    };
+    tuner::activate(glass_tuner.as_ref());
     let now = Instant::now();
-    State {
+    let mut state = State {
         store,
         native,
         cache: None,
@@ -1039,6 +1093,7 @@ fn init() -> State {
         system_dark,
         last_reload_check: now,
         last_theme_check: now,
+        glass_tuner,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
@@ -1069,7 +1124,13 @@ fn init() -> State {
         lightbox: None,
         lightbox_preview: std::cell::RefCell::new(None),
         attachment_previews: std::cell::RefCell::new(HashMap::new()),
+    };
+    if let Some(error) = glass_tuner_error {
+        let message = format!("Glass tuning: {error}");
+        state.status = message;
+        state.status_expires = Some(now + Duration::from_millis(5000));
     }
+    state
 }
 
 fn setup_cache(s: &mut State, waker: Waker) {
@@ -1305,7 +1366,11 @@ impl State {
     }
 
     fn palette(&self) -> Palette {
-        Palette::for_theme(self.theme_choice, self.system_dark)
+        let mut palette = Palette::for_theme(self.theme_choice, self.system_dark);
+        if let Some(tuning) = tuner::current() {
+            apply_glass_tuning(&mut palette, &tuning);
+        }
+        palette
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -2522,6 +2587,15 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
         if s.reload_if_changed() {
             changed = true;
         }
+    }
+    let glass_poll = match &mut s.glass_tuner {
+        Some(watcher) => watcher.poll_due(now),
+        None => None,
+    };
+    if let Some(poll) = glass_poll
+        && tuner::apply_poll(s, poll)
+    {
+        changed = true;
     }
     let Some(native) = &s.native else {
         return changed;
@@ -5455,6 +5529,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         let switch_top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
         let (switch_highlight, switch_outline) = glass_chrome_overlays(&p, "section-switch", 14.0);
+        let (switch_frost, switch_veil) = surface_glass(&p, GlassSurface::SectionSwitch);
         root = root.child(
             el().key("section-switch-wrap")
                 .w_full()
@@ -5467,12 +5542,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             &p,
                             popover_mark,
                             14.0,
-                            if p.is_dark {
-                                0.34
-                            } else {
-                                p.glass_frost.max(0.08)
-                            },
-                            if p.is_dark { 0.54 } else { 0.82 },
+                            switch_frost,
+                            switch_veil,
                         ))
                         .child(el().w_full().px(8.0).py(8.0).child(panel))
                         .child(switch_highlight)
@@ -5484,22 +5555,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut bottom_dock = col().key("bottom-dock").w_full();
     if !s.status.is_empty() {
         let (toast_highlight, toast_outline) = glass_chrome_overlays(&p, "toast", 12.0);
+        let (toast_frost, toast_veil) = surface_glass(&p, GlassSurface::Toast);
         bottom_dock = bottom_dock.child(
             el().key("status-wrap").w_full().px(14.0).pb(8.0).child(
                 el().w_full()
                     .radius(12.0)
                     .clip_rounded(12.0)
-                    .child(glass_fill(
-                        &p,
-                        popover_mark,
-                        12.0,
-                        if p.is_dark {
-                            0.26
-                        } else {
-                            p.glass_frost.max(0.06)
-                        },
-                        if p.is_dark { 0.58 } else { 0.78 },
-                    ))
+                    .child(glass_fill(&p, popover_mark, 12.0, toast_frost, toast_veil))
                     .child(
                         el().w_full()
                             .px(12.0)
@@ -5520,6 +5582,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         let copy_id = attachment_id.clone();
         let open_id = attachment_id.clone();
         let (modal_highlight, modal_outline) = glass_chrome_overlays(&p, "lightbox-card", 14.0);
+        let (modal_frost, modal_veil) = surface_glass(&p, GlassSurface::Lightbox);
         let modal_body = col()
             .w_full()
             .gap(10.0)
@@ -5618,13 +5681,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .max_w(680.0)
                     .radius(14.0)
                     .clip_rounded(14.0)
-                    .child(glass_fill(
-                        &p,
-                        popover_mark,
-                        14.0,
-                        if p.is_dark { 0.55 } else { 0.14 },
-                        0.88,
-                    ))
+                    .child(glass_fill(&p, popover_mark, 14.0, modal_frost, modal_veil))
                     .child(modal_body)
                     .child(modal_highlight)
                     .child(modal_outline)
@@ -5906,6 +5963,7 @@ mod tests {
             system_dark: false,
             last_reload_check: Instant::now(),
             last_theme_check: Instant::now(),
+            glass_tuner: None,
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
@@ -6595,6 +6653,58 @@ mod tests {
         assert_ne!(light.bg, dark.bg);
         assert_ne!(light.card, dark.card);
         assert_ne!(light.ink, dark.ink);
+    }
+
+    #[test]
+    fn glass_tuning_overrides_palette_tokens() {
+        let mut tuning = GlassTuning::default();
+
+        // Default tuning reproduces the shipped glass tokens in both modes.
+        let baseline_dark = Palette::dark();
+        let mut tuned_dark = baseline_dark;
+        apply_glass_tuning(&mut tuned_dark, &tuning);
+        assert_eq!(tuned_dark.glass_veil, baseline_dark.glass_veil);
+        assert_eq!(tuned_dark.glass_frost, baseline_dark.glass_frost);
+        assert_eq!(
+            tuned_dark.glass_outline.hex(),
+            baseline_dark.glass_outline.hex()
+        );
+        assert_eq!(
+            tuned_dark.glass_highlight.hex(),
+            baseline_dark.glass_highlight.hex()
+        );
+        let baseline_light = Palette::light();
+        let mut tuned_light = baseline_light;
+        apply_glass_tuning(&mut tuned_light, &tuning);
+        assert_eq!(tuned_light.glass_veil, baseline_light.glass_veil);
+        assert_eq!(tuned_light.glass_frost, baseline_light.glass_frost);
+        assert_eq!(
+            tuned_light.glass_outline.hex(),
+            baseline_light.glass_outline.hex()
+        );
+        assert_eq!(
+            tuned_light.glass_highlight.hex(),
+            baseline_light.glass_highlight.hex()
+        );
+
+        tuning.dark.veil = 0.71;
+        tuning.dark.frost = 0.33;
+        tuning.dark.outline = "#ff0000".into();
+        tuning.dark.outline_alpha = 0.5;
+        tuning.dark.highlight = "#00ff00".into();
+        tuning.dark.highlight_alpha = 0.25;
+        let mut p = Palette::dark();
+        apply_glass_tuning(&mut p, &tuning);
+        assert_eq!(p.glass_veil, 0.71);
+        assert_eq!(p.glass_frost, 0.33);
+        assert_eq!(p.glass_outline.hex(), "#ff000080");
+        assert_eq!(p.glass_highlight.hex(), "#00ff0040");
+        // Light tokens stay at the defaults.
+        assert_eq!(p.glass_veil, 0.71);
+        let mut light = Palette::light();
+        apply_glass_tuning(&mut light, &tuning);
+        assert_eq!(light.glass_veil, 0.72);
+        assert_eq!(light.glass_frost, 0.02);
     }
 
     #[test]
