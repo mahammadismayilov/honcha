@@ -24,8 +24,7 @@ if (-not $DataDir -and (Get-Process -Name OpenCopper -ErrorAction SilentlyContin
 }
 $tuningPath = (& $cli glass path | Select-Object -Last 1).Trim()
 Start-Process -FilePath $exe -ArgumentList '--glass-tuner' -WorkingDirectory $root
-Write-Host "Glass tuning file: $tuningPath"
-Write-Host 'Edit the JSON and save; running glass updates in ~120 ms.'
-Write-Host "Quick tweak: `"$cli`" glass set dark.veil 0.62"
-Write-Host "Also: `"$cli`" glass show | get <key> | reset"
-Write-Host 'Keys: dark.* / light.* (tint, tint_amount, veil, frost, bevel, depth, dispersion, magnification, shadow, rim, light_angle, outline, outline_alpha, highlight, highlight_alpha) plus section_switch/toast/lightbox dark/light frost and veil.'
+Write-Host "Glass Tuner window opened. Tuning file: $tuningPath"
+Write-Host 'Drag sliders to tune live; values save on release. JSON edits also reload in ~120 ms.'
+Write-Host 'Reopen the tuner from the main window right-click menu if you close it.'
+Write-Host "CLI tweak without the window: `"$cli`" glass set dark.veil 0.62 | show | get <key> | reset"

@@ -335,6 +335,22 @@ pub fn hex_rgb_u32(text: &str) -> Option<u32> {
     }
 }
 
+/// Parses `#rgb` or `#rrggbb` into RGB bytes.
+pub fn hex_rgb_bytes(text: &str) -> Option<[u8; 3]> {
+    hex_rgb_u32(text).map(|value| {
+        [
+            ((value >> 16) & 0xff) as u8,
+            ((value >> 8) & 0xff) as u8,
+            (value & 0xff) as u8,
+        ]
+    })
+}
+
+/// Formats RGB bytes as lowercase `#rrggbb`.
+pub fn rgb_hex(rgb: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", rgb[0], rgb[1], rgb[2])
+}
+
 fn num(value: f32) -> Value {
     let rounded = (value as f64 * 10_000.0).round() / 10_000.0;
     serde_json::Number::from_f64(rounded)
@@ -460,5 +476,8 @@ mod tests {
         assert_eq!(hex_rgb_u32("#12345"), None);
         assert_eq!(LensTuning::dark().tint_rgb(), Some(0x3a414b));
         assert_eq!(LensTuning::light().tint_rgb(), Some(0xffffff));
+        assert_eq!(hex_rgb_bytes("#3a414b"), Some([0x3a, 0x41, 0x4b]));
+        assert_eq!(hex_rgb_bytes("#abc"), Some([0xaa, 0xbb, 0xcc]));
+        assert_eq!(rgb_hex([0x3a, 0x41, 0x4b]), "#3a414b");
     }
 }

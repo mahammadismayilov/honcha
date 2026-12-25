@@ -24,7 +24,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 use opencopper::{
-    glass_tuning::GlassTuning,
+    glass_tuning::{GlassTuning, LensTuning, SurfaceModes, SurfaceTuning, hex_rgb_bytes, rgb_hex},
     model::{
         Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store,
         default_data_dir,
@@ -41,7 +41,7 @@ use rune::{
     Shadow, Shape, SharedWindowSpec, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
     WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
-use rune_kit::{Markdown, MarkdownStyle};
+use rune_kit::{ControlSize, Kit, Markdown, MarkdownStyle, Slider};
 
 mod gfx;
 mod theme;
@@ -912,9 +912,11 @@ struct State {
     update: UpdateState,
     settings_window: Option<WindowHandle>,
     sketch_window: Option<WindowHandle>,
+    tuner_window: Option<WindowHandle>,
     sketch_window_open: bool,
     theme_choice: ThemeChoice,
     system_dark: bool,
+    tuner_mode_dark: bool,
     last_reload_check: Instant,
     last_theme_check: Instant,
     glass_tuner: Option<tuner::Tuner>,
@@ -1079,6 +1081,7 @@ fn init() -> State {
         None => (None, None),
     };
     tuner::activate(glass_tuner.as_ref());
+    let tuner_mode_dark = theme::is_dark(theme_choice, system_dark);
     let now = Instant::now();
     let mut state = State {
         store,
@@ -1088,9 +1091,11 @@ fn init() -> State {
         update: UpdateState::Idle,
         settings_window: None,
         sketch_window: None,
+        tuner_window: None,
         sketch_window_open: false,
         theme_choice,
         system_dark,
+        tuner_mode_dark,
         last_reload_check: now,
         last_theme_check: now,
         glass_tuner,
@@ -1371,6 +1376,23 @@ impl State {
             apply_glass_tuning(&mut palette, &tuning);
         }
         palette
+    }
+
+    /// Applies a live glass edit from the tuner window. `save` writes the
+    /// tuning file on drag release and discrete actions.
+    fn edit_glass(&mut self, edit: impl FnOnce(&mut GlassTuning), save: bool) {
+        let mut save_error = None;
+        if let Some(watcher) = &mut self.glass_tuner {
+            if let Some(tuning) = watcher.update(edit) {
+                tuner::publish(Some(tuning));
+            }
+            if save && let Err(err) = watcher.save() {
+                save_error = Some(err);
+            }
+        }
+        if let Some(err) = save_error {
+            self.set_status(format!("Glass tuning save: {err}"));
+        }
     }
 
     fn set_status(&mut self, message: impl Into<String>) {
@@ -1902,6 +1924,13 @@ impl State {
                 handle.open();
             }
             None => self.set_status("Settings unavailable."),
+        }
+    }
+
+    fn open_glass_tuner(&mut self) {
+        match &self.tuner_window {
+            Some(handle) => handle.open(),
+            None => self.set_status("Glass tuner unavailable."),
         }
     }
 
@@ -2755,8 +2784,11 @@ fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
 fn open_header_menu(s: &mut State, press: PointerPress, tx: &mut Tx) {
     let pin = s.store.data.settings.always_on_top;
     let show_done = s.show_done;
-    let menu = PopupMenu::new()
-        .item(PopupItem::new("settings", "Settings"))
+    let mut menu = PopupMenu::new().item(PopupItem::new("settings", "Settings"));
+    if s.glass_tuner.is_some() {
+        menu = menu.item(PopupItem::new("glass-tuner", "Glass Tuner"));
+    }
+    menu = menu
         .separator()
         .item(PopupItem::new("new-section", "New section"))
         .item(PopupItem::new("show-done", "Show completed notes").checked(show_done))
@@ -2770,6 +2802,7 @@ fn open_header_menu(s: &mut State, press: PointerPress, tx: &mut Tx) {
         press,
         |s: &mut State, picked, tx: &mut Tx| match picked {
             Some("settings") => s.open_settings(),
+            Some("glass-tuner") => s.open_glass_tuner(),
             Some("new-section") => {
                 s.section_open = true;
                 tx.focus("section-name", false);
@@ -4197,6 +4230,666 @@ fn chord_row(
                     .font(small())
                     .color(p.ink),
                 ),
+        )
+}
+
+fn tuner_key_capture(_s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        tx.close_window();
+        return true;
+    }
+    if ev.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    false
+}
+
+#[derive(Clone, Copy)]
+enum TunerColor {
+    Tint,
+    Outline,
+    Highlight,
+}
+
+impl TunerColor {
+    fn title(self) -> &'static str {
+        match self {
+            TunerColor::Tint => "Tint",
+            TunerColor::Outline => "Outline",
+            TunerColor::Highlight => "Highlight",
+        }
+    }
+
+    fn keys(self) -> [&'static str; 3] {
+        match self {
+            TunerColor::Tint => ["tuner-tint-r", "tuner-tint-g", "tuner-tint-b"],
+            TunerColor::Outline => ["tuner-outline-r", "tuner-outline-g", "tuner-outline-b"],
+            TunerColor::Highlight => [
+                "tuner-highlight-r",
+                "tuner-highlight-g",
+                "tuner-highlight-b",
+            ],
+        }
+    }
+
+    fn hex(self, mode: &LensTuning) -> &str {
+        match self {
+            TunerColor::Tint => &mode.tint,
+            TunerColor::Outline => &mode.outline,
+            TunerColor::Highlight => &mode.highlight,
+        }
+    }
+
+    fn rgb(self, mode: &LensTuning) -> [u8; 3] {
+        hex_rgb_bytes(self.hex(mode)).unwrap_or([255, 255, 255])
+    }
+
+    fn write(self, mode: &mut LensTuning, rgb: [u8; 3]) {
+        let hex = rgb_hex(rgb);
+        match self {
+            TunerColor::Tint => mode.tint = hex,
+            TunerColor::Outline => mode.outline = hex,
+            TunerColor::Highlight => mode.highlight = hex,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tuner_slider_row(
+    p: &Palette,
+    key: &'static str,
+    label: &str,
+    value: f32,
+    display: String,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    on_change: impl Fn(&mut State, f32, bool) + 'static,
+) -> El {
+    let kit = Kit::neutral(p.is_dark);
+    let slider = Slider::new(key, value)
+        .range(range)
+        .step(step)
+        .keyboard_step(step)
+        .hide_label()
+        .control_size(ControlSize::Small)
+        .fill()
+        .on_change(on_change);
+    col()
+        .key(format!("{key}-row"))
+        .w_full()
+        .px(16.0)
+        .py(8.0)
+        .gap(3.0)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text(label.to_string()).font(type_::LABEL).color(p.ink))
+                .child(el().grow(1.0))
+                .child(text(display).font(small()).color(p.glass_muted)),
+        )
+        .child(slider.build(&kit))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tuner_lens_slider(
+    p: &Palette,
+    mode_dark: bool,
+    key: &'static str,
+    label: &'static str,
+    value: f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f32,
+    decimals: usize,
+    field: fn(&mut LensTuning) -> &mut f32,
+) -> El {
+    tuner_slider_row(
+        p,
+        key,
+        label,
+        value,
+        format!("{:.*}", decimals, value),
+        range,
+        step,
+        move |s: &mut State, value, done| {
+            s.edit_glass(
+                |tuning| {
+                    let mode = if mode_dark {
+                        &mut tuning.dark
+                    } else {
+                        &mut tuning.light
+                    };
+                    *field(mode) = value;
+                },
+                done,
+            );
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tuner_surface_slider(
+    p: &Palette,
+    mode_dark: bool,
+    key: &'static str,
+    label: &'static str,
+    value: f32,
+    step: f32,
+    surface: fn(&mut GlassTuning) -> &mut SurfaceModes,
+    field: fn(&mut SurfaceTuning) -> &mut f32,
+) -> El {
+    tuner_slider_row(
+        p,
+        key,
+        label,
+        value,
+        format!("{value:.2}"),
+        0.0..=1.0,
+        step,
+        move |s: &mut State, value, done| {
+            s.edit_glass(
+                |tuning| {
+                    let modes = surface(tuning);
+                    let mode = if mode_dark {
+                        &mut modes.dark
+                    } else {
+                        &mut modes.light
+                    };
+                    *field(mode) = value;
+                },
+                done,
+            );
+        },
+    )
+}
+
+fn tuner_color_slider(
+    p: &Palette,
+    mode_dark: bool,
+    key: &'static str,
+    label: &str,
+    color: TunerColor,
+    channel: usize,
+    value: u8,
+) -> El {
+    tuner_slider_row(
+        p,
+        key,
+        label,
+        value as f32,
+        value.to_string(),
+        0.0..=255.0,
+        1.0,
+        move |s: &mut State, value, done| {
+            let channel_value = value.round().clamp(0.0, 255.0) as u8;
+            s.edit_glass(
+                |tuning| {
+                    let mode = if mode_dark {
+                        &mut tuning.dark
+                    } else {
+                        &mut tuning.light
+                    };
+                    let mut rgb = color.rgb(mode);
+                    rgb[channel] = channel_value;
+                    color.write(mode, rgb);
+                },
+                done,
+            );
+        },
+    )
+}
+
+fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = s.palette();
+    let maximized = cx.is_maximized();
+    let outer = window_radius(maximized);
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    let fallback = GlassTuning::default();
+    let current = s.glass_tuner.as_ref().map(|watcher| watcher.current());
+    let tuning = current.as_deref().unwrap_or(&fallback);
+    let mode_dark = s.tuner_mode_dark;
+    let mode = if mode_dark {
+        &tuning.dark
+    } else {
+        &tuning.light
+    };
+    let tuning_path = s
+        .glass_tuner
+        .as_ref()
+        .map(|watcher| watcher.path().display().to_string())
+        .unwrap_or_default();
+
+    let mode_button = |key: &'static str, label: &'static str, dark: bool| {
+        let active = mode_dark == dark;
+        el().key(key)
+            .role("button")
+            .label(label)
+            .radius(7.0)
+            .px(10.0)
+            .py(4.0)
+            .fill(if active {
+                p.settings_seg_active_fill
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                0.5,
+                if active {
+                    p.settings_seg_active_border
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(p.settings_seg_hover)
+            .on_press(move |s: &mut State| {
+                s.tuner_mode_dark = dark;
+                s.theme_choice = if dark {
+                    ThemeChoice::Dark
+                } else {
+                    ThemeChoice::Light
+                };
+            })
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { p.ink } else { p.glass_muted }),
+            )
+    };
+    let mode_row = row()
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Target mode").font(type_::BODY).color(p.ink))
+                .child(
+                    text("Previews this theme in the main window (not saved).")
+                        .font(small())
+                        .wrap()
+                        .color(p.glass_muted),
+                ),
+        )
+        .child(
+            row()
+                .radius(9.0)
+                .fill(p.settings_seg_fill)
+                .border(0.5, p.settings_seg_border)
+                .px(2.5)
+                .py(2.5)
+                .gap(2.0)
+                .child(mode_button("tuner-mode-dark", "Dark", true))
+                .child(mode_button("tuner-mode-light", "Light", false)),
+        );
+    let actions_row = row()
+        .w_full()
+        .px(16.0)
+        .py(11.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            glass_button(&p, "tuner-reset", "Reset defaults").on_press(|s: &mut State| {
+                s.edit_glass(|tuning| *tuning = GlassTuning::default(), true);
+            }),
+        )
+        .child(glass_button(&p, "tuner-copy", "Copy JSON").on_press(
+            |s: &mut State, tx: &mut Tx| {
+                if let Some(watcher) = &s.glass_tuner {
+                    tx.copy(watcher.current().to_json_text());
+                    s.set_status("Glass tuning JSON copied.");
+                }
+            },
+        ))
+        .child(el().grow(1.0))
+        .child(
+            text(if mode_dark {
+                "Editing dark"
+            } else {
+                "Editing light"
+            })
+            .font(small())
+            .color(p.glass_muted),
+        );
+
+    let lens_group = settings_group(
+        &p,
+        "Lens optics",
+        vec![
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-veil",
+                "Veil",
+                mode.veil,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.veil,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-frost",
+                "Frost",
+                mode.frost,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.frost,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-tint-amount",
+                "Tint amount",
+                mode.tint_amount,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.tint_amount,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-bevel",
+                "Bevel",
+                mode.bevel,
+                0.0..=40.0,
+                0.5,
+                1,
+                |m| &mut m.bevel,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-depth",
+                "Depth",
+                mode.depth,
+                0.0..=40.0,
+                0.5,
+                1,
+                |m| &mut m.depth,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-dispersion",
+                "Dispersion",
+                mode.dispersion,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.dispersion,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-magnification",
+                "Magnification",
+                mode.magnification,
+                0.8..=1.3,
+                0.005,
+                3,
+                |m| &mut m.magnification,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-shadow",
+                "Shadow",
+                mode.shadow,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.shadow,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-rim",
+                "Rim",
+                mode.rim,
+                0.0..=2.0,
+                0.01,
+                2,
+                |m| &mut m.rim,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-light-angle",
+                "Light angle",
+                mode.light_angle,
+                -3.15..=3.15,
+                0.01,
+                2,
+                |m| &mut m.light_angle,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-outline-alpha",
+                "Outline alpha",
+                mode.outline_alpha,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.outline_alpha,
+            ),
+            tuner_lens_slider(
+                &p,
+                mode_dark,
+                "tuner-highlight-alpha",
+                "Highlight alpha",
+                mode.highlight_alpha,
+                0.0..=1.0,
+                0.01,
+                2,
+                |m| &mut m.highlight_alpha,
+            ),
+        ],
+    );
+
+    let mut color_rows = Vec::new();
+    for color in [TunerColor::Tint, TunerColor::Outline, TunerColor::Highlight] {
+        let rgb = color.rgb(mode);
+        color_rows.push(
+            row()
+                .w_full()
+                .px(16.0)
+                .pt(10.0)
+                .pb(2.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().size(14.0, 14.0)
+                        .radius(4.0)
+                        .fill(rune::color::hex(color.hex(mode)).unwrap_or(Color::WHITE))
+                        .border(0.5, p.line),
+                )
+                .child(
+                    text(format!("{}  {}", color.title(), rgb_hex(rgb)))
+                        .font(type_::LABEL)
+                        .color(p.ink),
+                ),
+        );
+        let keys = color.keys();
+        for (channel, channel_label) in ["R", "G", "B"].iter().enumerate() {
+            color_rows.push(tuner_color_slider(
+                &p,
+                mode_dark,
+                keys[channel],
+                &format!("{} {channel_label}", color.title()),
+                color,
+                channel,
+                rgb[channel],
+            ));
+        }
+    }
+    let color_group = settings_group(&p, "Colours", color_rows);
+
+    let surface_mode = |modes: SurfaceModes| {
+        if mode_dark { modes.dark } else { modes.light }
+    };
+    let switch_dims = surface_mode(tuning.section_switch);
+    let toast_dims = surface_mode(tuning.toast);
+    let lightbox_dims = surface_mode(tuning.lightbox);
+    let surface_group = settings_group(
+        &p,
+        "Surface overrides",
+        vec![
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-switch-frost",
+                "Section switcher frost",
+                switch_dims.frost,
+                0.01,
+                |t| &mut t.section_switch,
+                |m| &mut m.frost,
+            ),
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-switch-veil",
+                "Section switcher veil",
+                switch_dims.veil,
+                0.01,
+                |t| &mut t.section_switch,
+                |m| &mut m.veil,
+            ),
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-toast-frost",
+                "Toast frost",
+                toast_dims.frost,
+                0.01,
+                |t| &mut t.toast,
+                |m| &mut m.frost,
+            ),
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-toast-veil",
+                "Toast veil",
+                toast_dims.veil,
+                0.01,
+                |t| &mut t.toast,
+                |m| &mut m.veil,
+            ),
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-lightbox-frost",
+                "Lightbox frost",
+                lightbox_dims.frost,
+                0.01,
+                |t| &mut t.lightbox,
+                |m| &mut m.frost,
+            ),
+            tuner_surface_slider(
+                &p,
+                mode_dark,
+                "tuner-lightbox-veil",
+                "Lightbox veil",
+                lightbox_dims.veil,
+                0.01,
+                |t| &mut t.lightbox,
+                |m| &mut m.veil,
+            ),
+        ],
+    );
+
+    let content = col()
+        .key("tuner-content")
+        .w_full()
+        .px(24.0)
+        .pb(24.0)
+        .gap(20.0)
+        .child(settings_group(&p, "Tuning", vec![mode_row, actions_row]))
+        .child(lens_group)
+        .child(color_group)
+        .child(surface_group)
+        .child(
+            text(format!("Live file: {tuning_path}"))
+                .font(small())
+                .wrap()
+                .px(4.0)
+                .color(p.glass_muted),
+        );
+
+    col()
+        .key("tuner-root")
+        .w_full()
+        .h_full()
+        .radius(outer)
+        .clip_rounded(outer)
+        .gradient(p.settings_bg_top, p.settings_bg_bottom)
+        .border(0.55, p.settings_border)
+        .child(
+            row()
+                .key("tuner-header")
+                .window_drag()
+                .w_full()
+                .px(24.0)
+                .pt(18.0)
+                .pb(14.0)
+                .gap(10.0)
+                .center_y()
+                .child(
+                    text("◐")
+                        .font(tok::TextStyle::new(21.0, 400.0))
+                        .color(p.glass_label),
+                )
+                .child(
+                    text("Glass Tuner")
+                        .font(tok::TextStyle::new(21.0, 600.0))
+                        .color(p.ink),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    row()
+                        .key("tuner-caption-pill")
+                        .radius(15.0)
+                        .clip_rounded(15.0)
+                        .fill(p.settings_caption_fill)
+                        .border(0.5, p.settings_caption_border)
+                        .box_shadow(Shadow {
+                            y: 1.0,
+                            blur: 2.0,
+                            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.08 }),
+                            ..Shadow::default()
+                        })
+                        .child(glass_caption_button(
+                            &p,
+                            ChromeIcon::Minimize,
+                            "Minimize",
+                            |tx| tx.minimize(),
+                        ))
+                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
+                            tx.toggle_maximized()
+                        }))
+                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
+                            tx.close_window()
+                        })),
+                ),
+        )
+        .child(
+            el().key("tuner-scroll")
+                .grow(1.0)
+                .min_h(0.0)
+                .w_full()
+                .child(content.scroll(ScrollSpec::default()).shrink().min_h(0.0)),
         )
 }
 
@@ -5874,9 +6567,26 @@ fn main() {
     .on_key_capture(sketch_key_capture)
     .on_close(sketch_on_close)
     .on_visibility(sketch_on_visibility);
+    let tuner_spec = SharedWindowSpec::new(
+        "glass-tuner",
+        "OpenCopper Glass Tuner",
+        (430.0, 760.0),
+        tuner_view,
+    )
+    .min_size((380.0, 520.0))
+    .titlebar(Titlebar::new(66.0).controls(false))
+    .options(
+        WindowOptions::default()
+            .transparent(true)
+            .visible(false)
+            .min_size((380.0, 520.0)),
+    )
+    .keep_running()
+    .on_key_capture(tuner_key_capture);
     let mut app = App::new(spec);
     let settings_handle = app.shared_window(sec_spec);
     let sketch_handle = app.shared_window(sketch_spec);
+    let tuner_handle = app.shared_window(tuner_spec);
     let app_handle = app.handle();
     let ready_handle = app_handle.clone();
     app.titlebar(Titlebar::new(58.0).controls(false))
@@ -5912,6 +6622,12 @@ fn main() {
         })
         .on_ready(move |_| {
             ready_handle.update(|s: &mut State, _tx: &mut Tx| {
+                if s.glass_tuner.is_some()
+                    && !headless()
+                    && let Some(handle) = &s.tuner_window
+                {
+                    handle.open();
+                }
                 s.begin_update_check();
             });
         })
@@ -5919,6 +6635,7 @@ fn main() {
             let mut s = init();
             s.settings_window = Some(settings_handle.clone());
             s.sketch_window = Some(sketch_handle.clone());
+            s.tuner_window = Some(tuner_handle.clone());
             s.app_handle = Some(app_handle.clone());
             s
         })
@@ -5958,9 +6675,11 @@ mod tests {
             update: UpdateState::Idle,
             settings_window: None,
             sketch_window: None,
+            tuner_window: None,
             sketch_window_open: false,
             theme_choice: ThemeChoice::System,
             system_dark: false,
+            tuner_mode_dark: false,
             last_reload_check: Instant::now(),
             last_theme_check: Instant::now(),
             glass_tuner: None,

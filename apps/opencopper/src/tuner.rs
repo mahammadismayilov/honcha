@@ -22,7 +22,7 @@ pub fn current() -> Option<Arc<GlassTuning>> {
     cell().read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
-fn publish(value: Option<Arc<GlassTuning>>) {
+pub fn publish(value: Option<Arc<GlassTuning>>) {
     *cell().write().unwrap_or_else(|e| e.into_inner()) = value;
 }
 
@@ -73,6 +73,7 @@ pub struct Tuner {
     current: Arc<GlassTuning>,
     last_text: Option<String>,
     missing: bool,
+    dirty: bool,
     next_poll: Instant,
 }
 
@@ -111,13 +112,56 @@ impl Tuner {
             current: Arc::new(tuning),
             last_text: text,
             missing: false,
+            dirty: false,
             next_poll: Instant::now() + POLL_INTERVAL,
         };
         (tuner, error)
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn current(&self) -> Arc<GlassTuning> {
         Arc::clone(&self.current)
+    }
+
+    /// Applies an in-memory edit and returns the new tuning when it changed.
+    /// The file is not written until [`Tuner::save`] runs.
+    pub fn update(&mut self, edit: impl FnOnce(&mut GlassTuning)) -> Option<Arc<GlassTuning>> {
+        let mut tuning = (*self.current).clone();
+        edit(&mut tuning);
+        if tuning == *self.current {
+            return None;
+        }
+        self.current = Arc::new(tuning);
+        self.dirty = true;
+        Some(self.current())
+    }
+
+    /// Writes pending UI edits back to the tuning file atomically.
+    pub fn save(&mut self) -> Result<(), String> {
+        if !self.dirty {
+            return Ok(());
+        }
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        let text = self.current.to_json_text();
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, &text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+        if std::fs::rename(&tmp, &self.path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            std::fs::write(&self.path, &text)
+                .map_err(|e| format!("cannot write {}: {e}", self.path.display()))?;
+        }
+        self.last_text = Some(text);
+        self.missing = false;
+        self.dirty = false;
+        Ok(())
     }
 
     /// Polls when the 120 ms interval has elapsed.
@@ -151,6 +195,7 @@ impl Tuner {
         match GlassTuning::from_json_str(&text) {
             Ok(tuning) => {
                 self.current = Arc::new(tuning);
+                self.dirty = false;
                 Poll::Reloaded(self.current())
             }
             Err(err) => Poll::Error(concise(&err)),
@@ -262,6 +307,28 @@ mod tests {
         let (tuner, error) = Tuner::open(path);
         assert!(error.unwrap().contains("cannot read"));
         assert_eq!(tuner.current().dark.veil, 0.55);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ui_edits_update_memory_and_save_to_file() {
+        let dir = temp_dir("save");
+        let path = dir.join("glass-tuning.json");
+        write(&path, &default_json_text());
+        let (mut tuner, error) = Tuner::open(path.clone());
+        assert!(error.is_none());
+
+        let updated = tuner
+            .update(|t| t.dark.veil = 0.7)
+            .expect("edit changes tuning");
+        assert_eq!(updated.dark.veil, 0.7);
+        assert!(tuner.update(|t| t.dark.veil = 0.7).is_none());
+        tuner.save().unwrap();
+
+        let saved = GlassTuning::from_json_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved.dark.veil, 0.7);
+        assert!(matches!(tuner.poll(), Poll::Unchanged));
+        tuner.save().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
