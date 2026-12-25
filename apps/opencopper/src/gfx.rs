@@ -1,6 +1,7 @@
 //! Draws Rune's liquid-glass lens into `El::effect` slots on the notes window.
 //! The lens samples the app's own pixels behind each slot: notes under the
-//! floating search bar and composer, not the desktop behind the window.
+//! floating search bar, section bar, switcher, toast, and composer, not the
+//! desktop behind the window.
 
 use rune::compose::{Compositor, DeviceKey, Frame};
 use rune::render::{EffectPhase, KIND_EFFECT};
@@ -9,31 +10,52 @@ use rune_fx::{Fx, FxFrame, FxLayer, FxOptions, FxRenderer, FxSlot, LensParams, S
 use crate::State;
 
 pub const GLASS_SEARCH: u32 = 1;
+pub const GLASS_SEARCH_DARK: u32 = 2;
+pub const GLASS_POPOVER_LIGHT: u32 = 3;
 pub const GLASS_COMPOSER: u32 = 4;
+pub const GLASS_COMPOSER_DARK: u32 = 5;
+pub const GLASS_POPOVER_DARK: u32 = 6;
 
 fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
-    // Navigation glass stays clearer so notes read through it as they scroll.
-    // The composer is text-heavy, so it uses the more frosted regular variant.
-    let (bevel, depth, shadow, rim, dispersion, tint, tint_amount) = if mark == GLASS_COMPOSER {
-        (14.0, 18.0, 0.22, 1.70, 0.20, rgb(0xf6f7f8), 0.04)
+    let is_dark = matches!(
+        mark,
+        GLASS_SEARCH_DARK | GLASS_COMPOSER_DARK | GLASS_POPOVER_DARK
+    );
+    let params = if is_dark {
+        // Dark Liquid Glass (Apple "Regular" variant, adaptive): neutral tint
+        // lifts dark chrome like toolbar pills while bright/coloured content
+        // behind the glass still bleeds through, frost blurs it, and the rim
+        // stays a directional top-left specular arc.
+        LensParams {
+            frost: data[3],
+            veil: data[0],
+            bevel: 12.0,
+            depth: 16.0,
+            dispersion: 0.14,
+            magnification: 1.04,
+            shadow: 0.34,
+            rim: 0.09,
+            tint: rgb(0x3a414b),
+            tint_amount: 0.22,
+            ..Default::default()
+        }
     } else {
-        // macOS search pills read lighter than the chrome around them.
-        (16.0, 22.0, 0.10, 0.70, 0.26, rgb(0xffffff), 0.35)
+        // Bright macOS glass lens optics for light mode chrome.
+        LensParams {
+            frost: data[3],
+            veil: data[0],
+            bevel: 16.0,
+            depth: 22.0,
+            dispersion: 0.26,
+            magnification: 1.07,
+            shadow: 0.10,
+            rim: 0.70,
+            tint: rgb(0xffffff),
+            tint_amount: 0.35,
+            ..Default::default()
+        }
     };
-    Fx::lens(LensParams {
-        frost: data[3],
-        veil: data[0],
-        bevel,
-        depth,
-        dispersion,
-        magnification: 1.07,
-        shadow,
-        rim,
-        tint,
-        tint_amount,
-        ..Default::default()
-    })
-    .on(shape)
+    Fx::lens(params).on(shape)
 }
 
 struct FxCache {
@@ -65,7 +87,15 @@ impl Compositor<State> for Gfx {
                     continue;
                 }
                 let mark = paint.marks.get(n).copied().unwrap_or(0) & 0xff;
-                if !matches!(mark, GLASS_SEARCH | GLASS_COMPOSER) {
+                if !matches!(
+                    mark,
+                    GLASS_SEARCH
+                        | GLASS_SEARCH_DARK
+                        | GLASS_POPOVER_LIGHT
+                        | GLASS_COMPOSER
+                        | GLASS_COMPOSER_DARK
+                        | GLASS_POPOVER_DARK
+                ) {
                     continue;
                 }
                 let k = i.params[3];

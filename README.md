@@ -6,7 +6,7 @@
   Built in Rust with <a href="https://github.com/anomalyco/rune">Rune</a> (native GPU UI). No Electron, webview, account, or telemetry.</p>
   <p>
     <a href="https://github.com/mahammadismayilov/opencopper/releases/latest">
-      <img src="https://img.shields.io/badge/Download_for_Windows-0.3.7-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download OpenCopper 0.3.7 for Windows">
+      <img src="https://img.shields.io/badge/Download_for_Windows-0.4.0-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download OpenCopper 0.4.0 for Windows">
     </a>
   </p>
   <p>
@@ -24,10 +24,11 @@
 ## Why OpenCopper
 
 - **Capture from anywhere.** `Ctrl+Shift+Space` or double-tap Left Shift captures selected text from another app without stealing focus. Windows UI Automation is tried first, with a clipboard fallback that restores your original clipboard.
-- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, and a built-in sketch pad. Right-click a note to complete, expand, edit, merge, move, or delete it.
-- **Reuse and send.** Multi-select notes, copy them as Markdown, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
-- **Find and switch fast.** `Ctrl+F` searches notes, sources, and attachment names. `Ctrl+K` opens a section switcher; saving `# Name` alone creates that section. Remap global shortcuts and double-tap timing in Settings.
-- **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with JSON backup and restore that includes attachments.
+- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, an in-app image lightbox, and a built-in sketch pad with vector tool icons (pen, line, arrow, box, circle, text labels, eraser), stroke weights, dot grid, and screenshot/screen-snip background annotation. Drag notes to reorder within a section or across sections. Paste images or drop files into the composer with compact attachment rows, thumbnails for pictures, and attachment drag-out.
+- **Reuse and send.** Multi-select notes, copy them as Markdown or `@file` attachment paths, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
+- **Keyboard-first & adaptive theme.** Navigate notes with `Up`/`Down`, toggle done with `Space`, edit with `E`, delete with `Del`, jump sections with `Ctrl+1..9` or the frosted glass `Ctrl+K` switcher, and switch between System, Light, and Dark liquid-glass themes in Settings.
+- **Local CLI & MCP server.** Run `opencopper-cli mcp` over stdio to let local AI coding agents read, search, add, complete, or move notes in your backlog directly, with live sync into the open desktop window and zero cloud services.
+- **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with cross-process locking and JSON backup/restore including attachments.
 - **Native, not wrapped.** One self-contained executable built with Rust and Rune on wgpu/Direct3D 12, with Win32 window, taskbar, tray, and capture integration.
 
 ## Screenshots
@@ -47,9 +48,9 @@
 
 ## Install on Windows
 
-**Installer (recommended):** download [`OpenCopper-Setup-0.3.7.exe`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-Setup-0.3.7.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
+**Installer (recommended):** download [`OpenCopper-Setup-0.4.0.exe`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.4.0/OpenCopper-Setup-0.4.0.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
 
-**Portable:** download [`OpenCopper-windows-x64.zip`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.7/OpenCopper-windows-x64.zip), extract it, and run `OpenCopper.exe`.
+**Portable:** download [`OpenCopper-windows-x64.zip`](https://github.com/mahammadismayilov/opencopper/releases/download/v0.4.0/OpenCopper-windows-x64.zip), extract it, and run `OpenCopper.exe`.
 
 Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direct3D 12-capable graphics driver. The release build is self-contained: no Node, Rust, PowerShell, Cargo checkout, Windows SDK, or separate Visual C++ runtime is needed. On 0.3.6 and earlier, click the **Update** pill in the header to upgrade in place.
 
@@ -61,7 +62,8 @@ Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direc
 | Show or hide notes | `Ctrl+Alt+Space`, double-tap Right Shift, or tray icon |
 | New note | `Ctrl+N` |
 | Search notes | `Ctrl+F` |
-| Switch section | `Ctrl+K` |
+| Switch section | `Ctrl+K` or `Ctrl+1..9` |
+| Navigate / triage notes | `Up` / `Down`, `Space` (done), `E` (edit), `Del` |
 | Save draft / send selection | `Ctrl+Enter` |
 | Copy selected notes | `Ctrl+C` |
 | Merge selected notes | `Ctrl+M` |

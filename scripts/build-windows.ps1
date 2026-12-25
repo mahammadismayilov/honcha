@@ -21,6 +21,8 @@ if (-not $SkipTests) {
 }
 cargo build --release --locked
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
+cargo build --release --locked -p opencopper --bin opencopper-cli
+if ($LASTEXITCODE -ne 0) { throw 'CLI build failed.' }
 # Validate the executable's resource, rather than trusting a source manifest.
 $mt = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\mt.exe') | Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $mt) { throw 'Windows SDK manifest tool mt.exe was not found.' }
@@ -37,12 +39,14 @@ try {
 }
 New-Item -ItemType Directory -Force dist | Out-Null
 Copy-Item target\release\opencopper.exe dist\OpenCopper.exe
+Copy-Item target\release\opencopper-cli.exe dist\opencopper-cli.exe
 Copy-Item README.md, LICENSE, THIRD_PARTY.md dist
 Copy-Item LICENSES dist -Recurse -Force
-Compress-Archive -Path dist\OpenCopper.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\OpenCopper-windows-x64.zip -Force
+Compress-Archive -Path dist\OpenCopper.exe, dist\opencopper-cli.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\OpenCopper-windows-x64.zip -Force
 # Custom installer: stage the app payload, then build the Rune setup binary.
 New-Item -ItemType Directory -Force apps\installer\payload | Out-Null
 Copy-Item target\release\opencopper.exe apps\installer\payload\OpenCopper.exe -Force
+Copy-Item target\release\opencopper-cli.exe apps\installer\payload\opencopper-cli.exe -Force
 cargo build --release --locked -p opencopper-installer
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value

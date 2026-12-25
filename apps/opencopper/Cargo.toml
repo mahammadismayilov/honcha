@@ -1,6 +1,6 @@
 [package]
 name = "opencopper-app"
-version = "0.3.7"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 description = "OpenCopper desktop app (Rune UI)"
@@ -21,7 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 directories = "6"
 fs2 = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+ab_glyph = "0.2.32"
 ureq = "3"
 # Version anchor (not used directly): gpu-allocator's `windows` requirement
 # is a wide range, and cargo may resolve its edge to 0.61.3 while wgpu-hal

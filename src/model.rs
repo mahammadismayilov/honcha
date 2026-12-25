@@ -1,13 +1,37 @@
 use anyhow::{Context, Result, bail, ensure};
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    fs,
+    fs::{self, File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+/// Returns the default OpenCopper data directory.
+/// Honors `OPENCOPPER_DATA_DIR` when set to a non-empty value.
+pub fn default_data_dir() -> PathBuf {
+    if let Some(value) = std::env::var_os("OPENCOPPER_DATA_DIR")
+        && !value.is_empty()
+        && value.to_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        return PathBuf::from(value);
+    }
+    directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("data"))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Section {
@@ -47,6 +71,8 @@ pub struct Settings {
     pub capture_hotkey: String,
     #[serde(default = "default_summon_hotkey")]
     pub summon_hotkey: String,
+    #[serde(default)]
+    pub theme: ThemeMode,
 }
 fn default_capture_hotkey() -> String {
     "Ctrl+Shift+Space".into()
@@ -261,6 +287,7 @@ impl Default for Data {
                 start_with_windows: false,
                 capture_hotkey: default_capture_hotkey(),
                 summon_hotkey: default_summon_hotkey(),
+                theme: ThemeMode::System,
             },
         }
     }
@@ -324,6 +351,41 @@ impl Data {
             .join("\n")
     }
 }
+/// Lowercase-safe file extension for a stored attachment id: the source
+/// extension lowercased when it is short ASCII alphanumeric, else "bin".
+fn safe_extension(source: &Path) -> String {
+    source
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "bin".to_string())
+}
+/// Display name for an attachment: file name component only (capped at 1000
+/// UTF-8 bytes so it always passes `Data::validate`), else "Attachment".
+fn display_name(source: &Path) -> String {
+    let raw = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if raw.trim().is_empty() {
+        return "Attachment".into();
+    }
+    if raw.len() <= 1000 {
+        return raw;
+    }
+    let mut end = 1000;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &raw[..end];
+    if truncated.trim().is_empty() {
+        "Attachment".into()
+    } else {
+        truncated.to_string()
+    }
+}
 fn validate_attachment_id(id: &str) -> Result<()> {
     let (uuid, ext) = id.rsplit_once('.').context("Invalid attachment filename")?;
     Uuid::parse_str(uuid).context("Invalid attachment id")?;
@@ -333,27 +395,92 @@ fn validate_attachment_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    Some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
+}
+
+struct FileLock(File);
+
+impl FileLock {
+    fn open_lock_file(directory: &Path) -> Result<File> {
+        fs::create_dir_all(directory)?;
+        OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(directory.join("notes.lock"))
+            .context("Could not open notes.lock")
+    }
+    fn exclusive(directory: &Path) -> Result<Self> {
+        let file = Self::open_lock_file(directory)?;
+        file.lock_exclusive()
+            .context("Could not acquire exclusive lock on notes.lock")?;
+        Ok(Self(file))
+    }
+    fn shared(directory: &Path) -> Result<Self> {
+        let file = Self::open_lock_file(directory)?;
+        file.lock_shared()
+            .context("Could not acquire shared lock on notes.lock")?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+fn read_data(file: &Path) -> Result<Data> {
+    let data: Data = serde_json::from_slice(&fs::read(file)?).context(
+        "Could not read notes.json. Your file has not been overwritten; restore your backup.",
+    )?;
+    data.validate()?;
+    Ok(data)
+}
+
 pub struct Store {
     pub data: Data,
     pub directory: PathBuf,
+    stamp: Option<FileStamp>,
 }
 impl Store {
     pub fn open(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
+        let _lock = FileLock::exclusive(&directory)?;
         let file = directory.join("notes.json");
-        let data: Data = if file.exists() {
-            serde_json::from_slice(&fs::read(&file)?).context("Could not read notes.json. Your file has not been overwritten; restore your backup.")?
+        if file.exists() {
+            let data = read_data(&file)?;
+            let stamp = file_stamp(&file);
+            Ok(Self {
+                data,
+                directory,
+                stamp,
+            })
         } else {
-            Data::default()
-        };
-        data.validate()?;
-        let store = Self { data, directory };
-        if !file.exists() {
-            store.persist(&store.data)?;
+            let data = Data::default();
+            data.validate()?;
+            let mut store = Self {
+                data,
+                directory,
+                stamp: None,
+            };
+            store.stamp = store.persist(&store.data)?;
+            Ok(store)
         }
-        Ok(store)
     }
-    fn persist(&self, data: &Data) -> Result<()> {
+    fn persist(&self, data: &Data) -> Result<Option<FileStamp>> {
         data.validate()?;
         let file = self.directory.join("notes.json");
         let mut temp = tempfile::NamedTempFile::new_in(&self.directory)?;
@@ -363,13 +490,49 @@ impl Store {
             fs::copy(&file, self.directory.join("notes.json.bak"))?;
         }
         temp.persist(&file).map_err(|e| e.error)?;
-        Ok(())
+        Ok(file_stamp(&file))
+    }
+    /// Reloads `notes.json` from disk when its `(modified, len)` changed since
+    /// this `Store` last read or wrote it. Returns `Ok(true)` if reloaded.
+    pub fn reload_if_changed(&mut self) -> Result<bool> {
+        let file = self.directory.join("notes.json");
+        let current = file_stamp(&file);
+        if current == self.stamp || current.is_none() {
+            return Ok(false);
+        }
+        let _lock = FileLock::shared(&self.directory)?;
+        let locked_stamp = file_stamp(&file);
+        if locked_stamp == self.stamp || locked_stamp.is_none() {
+            return Ok(false);
+        }
+        let data = read_data(&file)?;
+        self.data = data;
+        self.stamp = locked_stamp;
+        Ok(true)
     }
     pub fn change(&mut self, f: impl FnOnce(&mut Data) -> Result<()>) -> Result<()> {
+        self.change_if(|d| {
+            f(d)?;
+            Ok(true)
+        })
+    }
+    fn change_if(&mut self, f: impl FnOnce(&mut Data) -> Result<bool>) -> Result<()> {
+        let _lock = FileLock::exclusive(&self.directory)?;
+        let file = self.directory.join("notes.json");
+        // Unconditionally reload under the exclusive lock so same-tick,
+        // same-length external writes cannot be missed by NTFS mtime granularity.
+        if file.exists() {
+            let latest = read_data(&file)?;
+            self.data = latest;
+            self.stamp = file_stamp(&file);
+        }
         let mut next = self.data.clone();
-        f(&mut next)?;
-        self.persist(&next)?;
+        if !f(&mut next)? {
+            return Ok(());
+        }
+        let stamp = self.persist(&next)?;
         self.data = next;
+        self.stamp = stamp;
         Ok(())
     }
     pub fn add(
@@ -427,6 +590,133 @@ impl Store {
             Ok(())
         })
     }
+    pub fn set_done(&mut self, note_id: Uuid, done: bool) -> Result<()> {
+        self.change(|d| {
+            let note = d
+                .notes
+                .iter_mut()
+                .find(|n| n.id == note_id)
+                .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
+            note.done = done;
+            Ok(())
+        })
+    }
+    pub fn delete_note(&mut self, note_id: Uuid) -> Result<()> {
+        self.change(|d| {
+            let before = d.notes.len();
+            d.notes.retain(|n| n.id != note_id);
+            ensure!(d.notes.len() < before, "Note not found");
+            Ok(())
+        })
+    }
+    /// Matches a section by exact UUID or case-insensitive name.
+    pub fn resolve_section(&self, name_or_id: &str) -> Option<Uuid> {
+        let trimmed = name_or_id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(id) = Uuid::parse_str(trimmed) {
+            return self.data.sections.iter().find(|s| s.id == id).map(|s| s.id);
+        }
+        let needle = trimmed.to_lowercase();
+        self.data
+            .sections
+            .iter()
+            .find(|s| s.name.to_lowercase() == needle)
+            .map(|s| s.id)
+    }
+    /// Matches a note by exact UUID or unique lowercase prefix (at least 6 chars).
+    pub fn resolve_note(&self, id_or_prefix: &str) -> Result<Uuid> {
+        let trimmed = id_or_prefix.trim();
+        ensure!(!trimmed.is_empty(), "Enter a note id or prefix");
+        if let Ok(id) = Uuid::parse_str(trimmed) {
+            return self
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.id)
+                .ok_or_else(|| anyhow::anyhow!("Note not found"));
+        }
+        let prefix = trimmed.to_lowercase();
+        ensure!(
+            prefix.len() >= 6,
+            "Note id prefix must be at least 6 characters"
+        );
+        let matches: Vec<Uuid> = self
+            .data
+            .notes
+            .iter()
+            .filter(|n| {
+                n.id.to_string().starts_with(&prefix)
+                    || (!prefix.contains('-') && n.id.simple().to_string().starts_with(&prefix))
+            })
+            .map(|n| n.id)
+            .collect();
+        match matches.len() {
+            1 => Ok(matches[0]),
+            0 => bail!("Note not found: {trimmed}"),
+            count => bail!("Ambiguous note id prefix '{trimmed}' ({count} matches)"),
+        }
+    }
+    /// Move one note to `target_section`. `before`: Some(other) inserts
+    /// immediately before that note (which must belong to `target_section`);
+    /// None appends to the end of `target_section`.
+    pub fn move_note(
+        &mut self,
+        note_id: Uuid,
+        target_section: Uuid,
+        before: Option<Uuid>,
+    ) -> Result<()> {
+        self.change_if(|d| {
+            ensure!(
+                d.sections.iter().any(|s| s.id == target_section),
+                "Section not found"
+            );
+            let current_pos = d
+                .notes
+                .iter()
+                .position(|n| n.id == note_id)
+                .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
+            if let Some(other) = before {
+                let target = d
+                    .notes
+                    .iter()
+                    .find(|n| n.id == other)
+                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
+                ensure!(
+                    target.section_id == target_section,
+                    "Target note is not in that section"
+                );
+                if other == note_id {
+                    return Ok(false);
+                }
+            }
+            // Short-circuit semantic no-op moves so we do not rewrite notes.json
+            // or overwrite notes.json.bak with identical contents.
+            if d.notes[current_pos].section_id == target_section {
+                let next_in_section = d.notes[current_pos + 1..]
+                    .iter()
+                    .find(|n| n.section_id == target_section)
+                    .map(|n| n.id);
+                if next_in_section == before {
+                    return Ok(false);
+                }
+            }
+            let mut note = d.notes.remove(current_pos);
+            note.section_id = target_section;
+            let insert_at = match before {
+                Some(other) => d
+                    .notes
+                    .iter()
+                    .position(|n| n.id == other)
+                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?,
+                None => d.notes.len(),
+            };
+            d.notes.insert(insert_at, note);
+            Ok(true)
+        })
+    }
     pub fn attachment_path(&self, id: &str) -> Result<PathBuf> {
         validate_attachment_id(id)?;
         Ok(self.directory.join("attachments").join(id))
@@ -437,24 +727,32 @@ impl Store {
             file.is_file() && size <= 50 * 1024 * 1024,
             "Files must be smaller than 50 MB"
         );
-        let ext = file
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| {
-                !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-            .unwrap_or("bin");
-        let id = format!("{}.{}", Uuid::new_v4(), ext);
+        let id = format!("{}.{}", Uuid::new_v4(), safe_extension(file));
         fs::create_dir_all(self.directory.join("attachments"))?;
         fs::copy(file, self.attachment_path(&id)?)?;
         Ok(Attachment {
             id,
-            name: file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
+            name: display_name(file),
             size,
+        })
+    }
+    /// Copy bytes into the attachments folder with a safe, unique id.
+    /// `name` is the display filename (clipboard images: "Pasted image.png").
+    /// Rejects empty payloads and payloads over 50 MB.
+    pub fn attach_bytes(&self, name: &str, bytes: &[u8]) -> Result<Attachment> {
+        ensure!(!bytes.is_empty(), "File is empty");
+        ensure!(
+            bytes.len() as u64 <= 50 * 1024 * 1024,
+            "Files must be smaller than 50 MB"
+        );
+        let source = Path::new(name);
+        let id = format!("{}.{}", Uuid::new_v4(), safe_extension(source));
+        fs::create_dir_all(self.directory.join("attachments"))?;
+        fs::write(self.attachment_path(&id)?, bytes)?;
+        Ok(Attachment {
+            id,
+            name: display_name(source),
+            size: bytes.len() as u64,
         })
     }
     pub fn export(&self, file: &Path) -> Result<()> {
@@ -523,8 +821,10 @@ impl Store {
         {
             a.id = remap[&a.id].clone();
         }
-        self.persist(&backup.data)?;
+        let _lock = FileLock::exclusive(&self.directory)?;
+        let stamp = self.persist(&backup.data)?;
         self.data = backup.data;
+        self.stamp = stamp;
         Ok(())
     }
     pub fn section(&mut self, name: String) -> Result<()> {
@@ -680,6 +980,64 @@ mod tests {
         assert_eq!(restored.data.notes.len(), 1);
     }
     #[test]
+    fn attach_bytes_saves_png_and_reports_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let bytes = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        let a = s.attach_bytes("Pasted image.png", &bytes).unwrap();
+        assert_eq!(a.name, "Pasted image.png");
+        assert_eq!(a.size, bytes.len() as u64);
+        assert!(a.id.ends_with(".png"));
+        let path = s.attachment_path(&a.id).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    #[test]
+    fn attach_bytes_rejects_empty_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        assert_eq!(
+            s.attach_bytes("x.png", &[]).unwrap_err().to_string(),
+            "File is empty"
+        );
+        let big = vec![0u8; 50 * 1024 * 1024 + 1];
+        assert_eq!(
+            s.attach_bytes("x.png", &big).unwrap_err().to_string(),
+            "Files must be smaller than 50 MB"
+        );
+    }
+    #[test]
+    fn attach_bytes_strips_display_name_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let a = s.attach_bytes("some/dir/Shot.PNG", b"data").unwrap();
+        assert_eq!(a.name, "Shot.PNG");
+        assert!(a.id.ends_with(".png"));
+        let b = s.attach_bytes("", b"data").unwrap();
+        assert_eq!(b.name, "Attachment");
+        assert!(b.id.ends_with(".bin"));
+        // Names longer than 1000 bytes truncate cleanly and pass Data::validate.
+        let long_name = format!("{}.png", "a".repeat(1200));
+        let c = s.attach_bytes(&long_name, b"data").unwrap();
+        assert!(c.name.len() <= 1000);
+        assert!(c.id.ends_with(".png"));
+        s.add("Long name note".into(), "".into(), vec![c]).unwrap();
+    }
+    #[test]
+    fn backup_roundtrip_keeps_attach_bytes_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("data")).unwrap();
+        let a = s.attach_bytes("Pasted image.png", b"png-bytes").unwrap();
+        s.add("With image".into(), "".into(), vec![a]).unwrap();
+        let backup = dir.path().join("backup.json");
+        s.export(&backup).unwrap();
+        let mut restored = Store::open(dir.path().join("restored")).unwrap();
+        restored.import(&backup).unwrap();
+        let path = restored
+            .attachment_path(&restored.data.notes[0].attachments[0].id)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"png-bytes");
+    }
+    #[test]
     fn corrupt_notes_are_never_overwritten_and_paths_cannot_escape() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("notes.json"), "broken").unwrap();
@@ -689,6 +1047,131 @@ mod tests {
             "broken"
         );
         assert!(validate_attachment_id("../../secret.txt").is_err());
+    }
+    fn section_note_texts(data: &Data, section: Uuid) -> Vec<&str> {
+        data.notes
+            .iter()
+            .filter(|n| n.section_id == section)
+            .map(|n| n.text.as_str())
+            .collect()
+    }
+    #[test]
+    fn move_note_reorders_within_section_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let section = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let b = s.add("B".into(), "".into(), vec![]).unwrap();
+        let c = s.add("C".into(), "".into(), vec![]).unwrap();
+        s.move_note(c, section, Some(a)).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+        s.move_note(a, section, Some(b)).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+        drop(s);
+        let s = Store::open(dir.path().into()).unwrap();
+        assert_eq!(section_note_texts(&s.data, section), ["C", "A", "B"]);
+    }
+    #[test]
+    fn move_note_moves_across_sections_and_preserves_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let _b = s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Later".into()).unwrap();
+        let second = s.data.sections[1].id;
+        let x = s.add("X".into(), "".into(), vec![]).unwrap();
+        let y = s.add("Y".into(), "".into(), vec![]).unwrap();
+        s.move_note(a, second, Some(y)).unwrap();
+        assert_eq!(section_note_texts(&s.data, first), ["B"]);
+        assert_eq!(section_note_texts(&s.data, second), ["X", "A", "Y"]);
+        let moved = s.data.notes.iter().find(|n| n.id == a).unwrap();
+        assert_eq!(moved.section_id, second);
+        assert_eq!(s.data.notes.iter().find(|n| n.id == x).unwrap().text, "X");
+    }
+    #[test]
+    fn move_note_to_end_and_empty_section() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Empty".into()).unwrap();
+        let empty = s.data.sections[1].id;
+        s.move_note(a, empty, None).unwrap();
+        assert_eq!(section_note_texts(&s.data, empty), ["A"]);
+        assert_eq!(section_note_texts(&s.data, first), ["B"]);
+        let b = s.data.notes.iter().find(|n| n.text == "B").unwrap().id;
+        s.move_note(b, empty, None).unwrap();
+        assert_eq!(section_note_texts(&s.data, empty), ["A", "B"]);
+    }
+    #[test]
+    fn move_note_rejects_bad_ids_and_foreign_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        s.section("Later".into()).unwrap();
+        let second = s.data.sections[1].id;
+        let x = s.add("X".into(), "".into(), vec![]).unwrap();
+        let before = fs::read(s.directory.join("notes.json")).unwrap();
+        assert_eq!(
+            s.move_note(Uuid::new_v4(), first, None)
+                .unwrap_err()
+                .to_string(),
+            "Note not found"
+        );
+        assert_eq!(
+            s.move_note(a, Uuid::new_v4(), None)
+                .unwrap_err()
+                .to_string(),
+            "Section not found"
+        );
+        assert_eq!(
+            s.move_note(a, first, Some(x)).unwrap_err().to_string(),
+            "Target note is not in that section"
+        );
+        assert_eq!(
+            s.move_note(a, first, Some(Uuid::new_v4()))
+                .unwrap_err()
+                .to_string(),
+            "Target note is not in that section"
+        );
+        assert_eq!(second, s.data.sections[1].id);
+        assert_eq!(before, fs::read(s.directory.join("notes.json")).unwrap());
+        assert_eq!(section_note_texts(&s.data, first), ["A"]);
+    }
+    #[test]
+    fn move_note_before_self_is_noop_and_backup_keeps_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let first = s.data.sections[0].id;
+        let a = s.add("A".into(), "".into(), vec![]).unwrap();
+        let b = s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Other".into()).unwrap();
+        let other = s.data.sections[1].id;
+        // Self-target in a mismatched section must be rejected.
+        assert_eq!(
+            s.move_note(b, other, Some(b)).unwrap_err().to_string(),
+            "Target note is not in that section"
+        );
+        // No-op moves in the same section must not overwrite notes.json.bak.
+        let bak_path = s.directory.join("notes.json.bak");
+        fs::write(&bak_path, "sentinel-bak").unwrap();
+        s.move_note(b, first, Some(b)).unwrap();
+        s.move_note(a, first, Some(b)).unwrap();
+        s.move_note(b, first, None).unwrap();
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "sentinel-bak");
+        assert_eq!(section_note_texts(&s.data, first), ["A", "B"]);
+        s.move_note(b, first, Some(a)).unwrap();
+        let backup = dir.path().join("backup.json");
+        s.export(&backup).unwrap();
+        let mut restored = Store::open(dir.path().join("restored")).unwrap();
+        restored.import(&backup).unwrap();
+        assert_eq!(
+            section_note_texts(&restored.data, restored.data.sections[0].id),
+            ["B", "A"]
+        );
     }
     #[test]
     fn complete_move_and_section_survive_restart() {
@@ -709,5 +1192,139 @@ mod tests {
                 .iter()
                 .any(|n| n.id == id && n.done && n.section_id == s.data.settings.active_section)
         );
+    }
+    #[test]
+    fn theme_mode_serde_roundtrip_and_legacy_default() {
+        for mode in [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark] {
+            let encoded = serde_json::to_string(&mode).unwrap();
+            let decoded: ThemeMode = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, mode);
+        }
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::System).unwrap(),
+            "\"system\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ThemeMode::Light).unwrap(),
+            "\"light\""
+        );
+        assert_eq!(serde_json::to_string(&ThemeMode::Dark).unwrap(), "\"dark\"");
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut json = serde_json::to_value(Data::default()).unwrap();
+        json["settings"].as_object_mut().unwrap().remove("theme");
+        fs::write(
+            dir.path().join("notes.json"),
+            serde_json::to_vec(&json).unwrap(),
+        )
+        .unwrap();
+        let mut store = Store::open(dir.path().into()).unwrap();
+        assert_eq!(store.data.settings.theme, ThemeMode::System);
+        store
+            .change(|d| {
+                d.settings.theme = ThemeMode::Dark;
+                Ok(())
+            })
+            .unwrap();
+        let reopened = Store::open(dir.path().into()).unwrap();
+        assert_eq!(reopened.data.settings.theme, ThemeMode::Dark);
+    }
+    #[test]
+    fn concurrent_stores_reload_and_do_not_clobber_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Store::open(dir.path().into()).unwrap();
+        let mut b = Store::open(dir.path().into()).unwrap();
+
+        assert!(!a.reload_if_changed().unwrap());
+        assert!(dir.path().join("notes.lock").exists());
+
+        let id_a = a.add("From store A".into(), "A".into(), vec![]).unwrap();
+        // B must observe A's write via reload_if_changed.
+        assert!(b.reload_if_changed().unwrap());
+        assert!(!b.reload_if_changed().unwrap());
+        assert!(b.data.notes.iter().any(|n| n.id == id_a));
+
+        // Now mutate through A and B without calling reload_if_changed on B first.
+        let id_a2 = a.add("Second from A".into(), "A".into(), vec![]).unwrap();
+        let id_b = b.add("From store B".into(), "B".into(), vec![]).unwrap();
+
+        assert!(a.reload_if_changed().unwrap());
+        let ids: HashSet<Uuid> = a.data.notes.iter().map(|n| n.id).collect();
+        assert!(ids.contains(&id_a));
+        assert!(ids.contains(&id_a2));
+        assert!(ids.contains(&id_b));
+        assert_eq!(a.data.notes.len(), 3);
+    }
+    #[test]
+    fn set_done_delete_note_and_resolvers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
+        let inbox = s.data.sections[0].id;
+        assert_eq!(s.resolve_section("inbox"), Some(inbox));
+        assert_eq!(s.resolve_section("INBOX"), Some(inbox));
+        assert_eq!(s.resolve_section(&inbox.to_string()), Some(inbox));
+        assert_eq!(s.resolve_section("missing"), None);
+
+        let id = s.add("Task one".into(), "".into(), vec![]).unwrap();
+        let prefix = &id.to_string()[..8];
+        assert_eq!(s.resolve_note(&id.to_string()).unwrap(), id);
+        assert_eq!(s.resolve_note(prefix).unwrap(), id);
+        assert_eq!(s.resolve_note(&prefix.to_uppercase()).unwrap(), id);
+        assert!(s.resolve_note("abc").is_err());
+        assert!(s.resolve_note("00000000").is_err());
+
+        s.set_done(id, true).unwrap();
+        assert!(s.data.notes[0].done);
+        s.set_done(id, false).unwrap();
+        assert!(!s.data.notes[0].done);
+
+        s.delete_note(id).unwrap();
+        assert!(s.data.notes.is_empty());
+        assert!(s.delete_note(id).is_err());
+
+        // Ambiguous prefix detection with a synthetic pair of notes.
+        let id1 = Uuid::parse_str("abcdef01-0000-4000-8000-000000000001").unwrap();
+        let id2 = Uuid::parse_str("abcdef01-0000-4000-8000-000000000002").unwrap();
+        s.change(|d| {
+            for id in [id1, id2] {
+                d.notes.push(Note {
+                    id,
+                    section_id: inbox,
+                    text: "dup".into(),
+                    done: false,
+                    source: "".into(),
+                    created_at: 1,
+                    attachments: vec![],
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let err = s.resolve_note("abcdef01").unwrap_err().to_string();
+        assert!(err.contains("Ambiguous"), "unexpected error: {err}");
+    }
+    #[test]
+    fn default_data_dir_returns_non_empty_path() {
+        let dir = default_data_dir();
+        assert!(!dir.as_os_str().is_empty());
+    }
+    #[test]
+    fn move_note_handles_concurrent_delete_without_panicking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = Store::open(dir.path().into()).unwrap();
+        let sec = a.data.sections[0].id;
+        let n1 = a.add("First".into(), "".into(), vec![]).unwrap();
+        let n2 = a.add("Second".into(), "".into(), vec![]).unwrap();
+
+        let mut b = Store::open(dir.path().into()).unwrap();
+        // Store B deletes n1 externally, then Store A (with stale memory) tries to move it.
+        b.delete_note(n1).unwrap();
+        let err = a.move_note(n1, sec, Some(n2)).unwrap_err().to_string();
+        assert_eq!(err, "Note not found");
+        // Store A also survives moving a live note before a concurrently deleted target.
+        let n3 = b.add("Third".into(), "".into(), vec![]).unwrap();
+        b.delete_note(n2).unwrap();
+        let err = a.move_note(n3, sec, Some(n2)).unwrap_err().to_string();
+        assert_eq!(err, "Target note is not in that section");
     }
 }

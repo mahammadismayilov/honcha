@@ -2,6 +2,8 @@
 mod keyboard;
 #[cfg(windows)]
 mod panel;
+pub mod snip;
+pub use snip::SnipImage;
 use std::sync::mpsc::{self, Receiver};
 
 #[derive(Debug)]
@@ -74,7 +76,17 @@ impl Native {
         #[cfg(windows)]
         windows_impl::hide();
     }
+    /// Hides the main window without spawning focus-return to the previous app
+    /// (used right before showing our own topmost screen-snip overlay).
+    pub fn hide_silent(&self) {
+        #[cfg(windows)]
+        windows_impl::hide_silent();
+    }
     pub fn show(&self) {
+        #[cfg(windows)]
+        windows_impl::show();
+    }
+    pub fn show_current() {
         #[cfg(windows)]
         windows_impl::show();
     }
@@ -157,6 +169,21 @@ impl Native {
         #[cfg(not(windows))]
         true
     }
+    /// Reads Windows app theme preference (read-only). Returns `false` on non-Windows or error.
+    pub fn system_dark_mode() -> bool {
+        #[cfg(windows)]
+        {
+            windows_impl::system_dark_mode()
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
+    /// Launches an interactive region snip overlay across the virtual screen.
+    pub fn snip_region() -> anyhow::Result<Option<SnipImage>> {
+        snip::snip_region()
+    }
     #[cfg(windows)]
     pub fn bind_window(handle: isize) {
         windows_impl::bind_window(handle);
@@ -213,8 +240,9 @@ mod windows_impl {
                 LibraryLoader::GetModuleHandleW,
                 Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock},
                 Registry::{
-                    HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ,
-                    RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegSetValueExW,
+                    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_DWORD,
+                    REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+                    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
                 },
                 Threading::{AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId},
             },
@@ -1420,8 +1448,39 @@ mod windows_impl {
     pub fn hide() {
         panel::hide(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
     }
+    pub fn hide_silent() {
+        panel::hide_silent(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
     pub fn show() {
         panel::show(HWND(APP_WINDOW.load(Ordering::Relaxed) as *mut _));
+    }
+    pub fn system_dark_mode() -> bool {
+        unsafe {
+            let mut key = HKEY::default();
+            let rc = RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"),
+                None,
+                KEY_READ,
+                &mut key,
+            );
+            if rc != windows::Win32::Foundation::ERROR_SUCCESS {
+                return false;
+            }
+            let mut value: u32 = 1;
+            let mut size = std::mem::size_of::<u32>() as u32;
+            let mut kind = REG_VALUE_TYPE::default();
+            let rc = RegQueryValueExW(
+                key,
+                w!("AppsUseLightTheme"),
+                None,
+                Some(&mut kind),
+                Some((&mut value as *mut u32).cast::<u8>()),
+                Some(&mut size),
+            );
+            let _ = RegCloseKey(key);
+            rc == windows::Win32::Foundation::ERROR_SUCCESS && kind == REG_DWORD && value == 0
+        }
     }
     pub fn set_autostart(enabled: bool) -> Result<()> {
         const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -1534,6 +1593,10 @@ mod windows_impl {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT,
         };
+        #[test]
+        fn system_dark_mode_reads_without_panicking() {
+            let _dark: bool = super::super::Native::system_dark_mode();
+        }
         #[test]
         fn clipboard_objects_are_independent_and_bounded() {
             unsafe {
