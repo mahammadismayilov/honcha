@@ -190,9 +190,9 @@ const SECTION_BAND: f32 = 48.0;
 
 fn chrome_insets(s: &State) -> (f32, f32) {
     let top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
-    let mut bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
+    let mut bottom = if s.composer_is_open() { 116.0 } else { 68.0 };
     if !s.pending.is_empty() {
-        bottom += 150.0;
+        bottom += (s.pending.len().min(3) as f32) * 58.0;
     }
     if !s.status.is_empty() {
         bottom += 44.0;
@@ -561,17 +561,21 @@ fn eraser_samples_px(points: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
 /// last stroke, so popping an eraser restores what it erased.
 fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize> {
     const ERASER_RADIUS: f32 = 14.0;
+    let erasers: Vec<(usize, Vec<(f32, f32)>)> = strokes
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.tool == Tool::Eraser)
+        .map(|(j, eraser)| (j, eraser_samples_px(&eraser.points, ERASER_RADIUS * 0.5)))
+        .collect();
     let mut visible = Vec::new();
     for (index, stroke) in strokes.iter().enumerate() {
         if stroke.tool == Tool::Eraser {
             continue;
         }
-        let erased = strokes
+        let erased = erasers
             .iter()
-            .enumerate()
-            .filter(|(j, s)| *j > index && s.tool == Tool::Eraser)
-            .any(|(_, eraser)| {
-                let samples = eraser_samples_px(&eraser.points, ERASER_RADIUS * 0.5);
+            .filter(|(j, _)| *j > index)
+            .any(|(_, samples)| {
                 if stroke.tool == Tool::Text {
                     let (x0, y0, x1, y1) = text_bounds_px(stroke);
                     return samples.iter().any(|p| {
@@ -995,17 +999,23 @@ fn decode_attachment_preview(
     })
 }
 
-/// Thumbnail element for a decoded image, capped at 180x120pt with the
-/// image letterboxed inside (Fit), at least 44pt wide so it stays tappable.
-fn attachment_thumb(preview: &AttachmentPreview) -> El {
+/// Thumbnail element for a decoded image, sized inside `max_w x max_h` with
+/// the image letterboxed inside (Fit) and a crisp rounded hairline overlay.
+fn attachment_thumb_sized(
+    preview: &AttachmentPreview,
+    max_w: f32,
+    max_h: f32,
+    min_side: f32,
+    radius: f32,
+) -> El {
     let w = preview.width.max(1) as f32;
     let h = preview.height.max(1) as f32;
-    let scale = (180.0 / w).min(120.0 / h);
-    let tw = (w * scale).clamp(44.0, 180.0);
-    let th = (h * scale).clamp(44.0, 120.0);
+    let scale = (max_w / w).min(max_h / h);
+    let tw = (w * scale).clamp(min_side, max_w);
+    let th = (h * scale).clamp(min_side, max_h);
     el().size(tw, th)
-        .radius(8.0)
-        .clip_rounded(8.0)
+        .radius(radius)
+        .clip_rounded(radius)
         .fill(Color::WHITE)
         .child(
             el().w_full()
@@ -1016,10 +1026,24 @@ fn attachment_thumb(preview: &AttachmentPreview) -> El {
             el().absolute(0.0, 0.0)
                 .w_full()
                 .h_full()
-                .radius(8.0)
+                .radius(radius)
                 .border(1.0, c(LINE))
                 .inert(),
         )
+}
+
+fn attachment_thumb(preview: &AttachmentPreview) -> El {
+    attachment_thumb_sized(preview, 180.0, 120.0, 44.0, 8.0)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 impl State {
@@ -1171,6 +1195,11 @@ impl State {
         self.attachment_previews
             .borrow_mut()
             .retain(|id, _| live.contains(id.as_str()));
+    }
+
+    fn remove_pending(&mut self, id: &str) {
+        self.pending.retain(|a| a.id != id);
+        self.prune_attachment_previews();
     }
 
     fn clear_draft(&mut self, tx: &mut Tx) {
@@ -2089,6 +2118,7 @@ enum ChromeIcon {
     Restore,
     Close,
     Search,
+    Plus,
 }
 
 /// Vector chrome icons matching the GPUI app's canvas-drawn icons:
@@ -2138,6 +2168,9 @@ fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
                 stroke,
             )
         }
+        ChromeIcon::Plus => Shape::new()
+            .line([7.0, 3.0], [7.0, 11.0], 1.3, LineCap::Round, stroke)
+            .line([3.0, 7.0], [11.0, 7.0], 1.3, LineCap::Round, stroke),
     };
     canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
 }
@@ -3923,11 +3956,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .clip_rounded(0.0)
         });
 
-    // Composer: port of the GPUI card — circle marker + field, clear-draft
-    // and pending attachments when dirty, File/Sketch/Save toolbar when open.
-    // The toolbar wrapper is always mounted and animates height/opacity
-    // (180ms ease-out, GPUI Motion parity) when animations are enabled.
+    // Composer: compact glass pill when closed (matching the search bar's
+    // vertical rhythm and leading icon), expanding cleanly into a structured
+    // multiline draft card with compact attachment rows and an action footer.
     let composer_open = s.composer_is_open();
+    let composer_dirty =
+        s.editing.is_some() || !s.pending.is_empty() || !s.composer.text.is_empty();
     let placeholder = s.draft_placeholder();
     let composer_field = auto_grow(
         text_input(&s.composer, type_::BODY)
@@ -3965,82 +3999,173 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         1,
         8,
     );
-    let mut composer_col = col().key("composer-col").w_full().gap(8.0).child(
+    let mut composer_col = col().key("composer-col").w_full();
+    if s.editing.is_some() {
+        composer_col = composer_col.child(
+            row()
+                .key("composer-editing-bar")
+                .w_full()
+                .pb(6.0)
+                .center_y()
+                .child(
+                    el().radius(6.0)
+                        .px(6.0)
+                        .py(2.0)
+                        .fill(c(ACCENT).alpha(0.12))
+                        .child(text("Editing note").font(small()).color(c(ACCENT))),
+                ),
+        );
+    }
+    composer_col = composer_col.child(
         row()
+            .key("composer-input-row")
             .w_full()
-            .gap(4.0)
-            .center_y()
-            .child(el().size(16.0, 16.0).radius(8.0).border(1.0, c(MUTED)))
+            .gap(7.0)
+            .child(
+                el().h(type_::BODY.line_px())
+                    .center_y()
+                    .on_press(|s: &mut State, tx: &mut Tx| {
+                        s.composer_open = true;
+                        tx.focus("composer", false);
+                    })
+                    .child(chrome_icon(ChromeIcon::Plus)),
+            )
             .child(el().grow(1.0).min_w(0.0).child(composer_field)),
     );
-    if s.editing.is_some() || !s.pending.is_empty() || !s.composer.text.is_empty() {
+    if s.drop_hover && !s.drawing_open {
         composer_col = composer_col.child(
+            el().pt(6.0)
+                .child(text("Drop to attach").font(small()).color(c(ACCENT))),
+        );
+    }
+    if !s.pending.is_empty() {
+        let mut pending_list = col().key("pending-list").w_full().pt(8.0).gap(6.0);
+        for attachment in &s.pending {
+            let preview = preview_for_attachment(s, attachment);
+            let remove_id = attachment.id.clone();
+            let remove_btn = el()
+                .key(format!("pending-remove/{}", attachment.id))
+                .role("button")
+                .label("Remove attachment")
+                .size(22.0, 22.0)
+                .radius(11.0)
+                .center()
+                .hover_fill(c("#dce1e5"))
+                .on_press(move |s: &mut State| s.remove_pending(&remove_id))
+                .child(text("×").font(type_::LABEL).color(c(MUTED)));
+            let meta = col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(attachment.name.clone())
+                        .font(type_::LABEL)
+                        .color(c(INK)),
+                )
+                .child(
+                    text(format_bytes(attachment.size))
+                        .font(small())
+                        .color(c(MUTED)),
+                );
+            let row_el = match &preview {
+                Some(preview) => row()
+                    .key(format!("pending/{}", attachment.id))
+                    .w_full()
+                    .radius(10.0)
+                    .fill(c("#ffffff").alpha(0.62))
+                    .border(0.5, c(LINE))
+                    .px(6.0)
+                    .py(5.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(attachment_thumb_sized(preview, 52.0, 38.0, 26.0, 6.0))
+                    .child(meta)
+                    .child(remove_btn),
+                None => row()
+                    .key(format!("pending/{}", attachment.id))
+                    .w_full()
+                    .radius(10.0)
+                    .fill(c("#ffffff").alpha(0.62))
+                    .border(0.5, c(LINE))
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(text("↗").font(type_::LABEL).color(c(ACCENT)))
+                    .child(meta)
+                    .child(remove_btn),
+            };
+            pending_list = pending_list.child(row_el);
+        }
+        composer_col = composer_col.child(pending_list);
+    }
+    // Always-mounted footer wrapper: animates height/opacity cleanly with
+    // zero dead vertical space when closed.
+    let mut toolbar_row = row()
+        .key("composer-toolbar")
+        .w_full()
+        .h(26.0)
+        .gap(2.0)
+        .center_y()
+        .child(
+            text_button("attach", "+ File", MUTED)
+                .radius(8.0)
+                .on_press(|s: &mut State, tx: &mut Tx| s.attach_files(tx)),
+        )
+        .child(
+            text_button("sketch", "Sketch", MUTED)
+                .radius(8.0)
+                .on_press(|s: &mut State| {
+                    if s.sketch_window_open {
+                        s.open_sketch_window();
+                    } else {
+                        s.drawing_open = true;
+                    }
+                }),
+        )
+        .child(el().grow(1.0));
+    if composer_dirty {
+        toolbar_row = toolbar_row.child(
             el().key("clear-draft-wrap").child(
-                text_button("clear-draft", "Clear draft", MUTED)
+                text_button("clear-draft", "Clear", MUTED)
+                    .label("Clear draft")
+                    .radius(8.0)
                     .on_press(|s: &mut State, tx: &mut Tx| s.clear_draft(tx)),
             ),
         );
     }
-    if s.drop_hover && !s.drawing_open {
-        composer_col = composer_col.child(text("Drop to attach").font(small()).color(c(ACCENT)));
-    }
-    for attachment in &s.pending {
-        let preview = preview_for_attachment(s, attachment);
-        let row_el = match &preview {
-            Some(preview) => el().key(format!("pending/{}", attachment.id)).child(
-                col()
-                    .gap(4.0)
-                    .child(attachment_thumb(preview))
-                    .child(text(attachment.name.clone()).font(small()).color(c(MUTED))),
+    toolbar_row = toolbar_row.child(
+        el().key("save")
+            .role("button")
+            .label("Save note")
+            .radius(9.0)
+            .px(10.0)
+            .py(4.0)
+            .fill(c(ACCENT))
+            .hover_fill(c("#0066d6"))
+            .on_press(|s: &mut State, tx: &mut Tx| s.save_note(tx))
+            .child(
+                text(if s.editing.is_some() {
+                    "Update ↵"
+                } else {
+                    "Save ↵"
+                })
+                .font(type_::LABEL)
+                .color(Color::WHITE),
             ),
-            None => el().key(format!("pending/{}", attachment.id)).child(
-                text(format!("↗ {}", attachment.name))
-                    .font(small())
-                    .color(c(ACCENT)),
-            ),
-        };
-        composer_col = composer_col.child(row_el);
-    }
-    // Always-mounted wrapper: height/opacity animate between states
-    // (GPUI Motion: 180ms ease-out, continuous retarget, clipped).
+    );
     let mut toolbar_wrap = el()
         .key("composer-toolbar-wrap")
         .w_full()
-        .h(if composer_open { 28.0 } else { 0.0 })
+        .h(if composer_open { 41.0 } else { 0.0 })
         .clip_soft(0.0)
         .child(
-            row()
-                .key("composer-toolbar")
+            col()
                 .w_full()
-                .h(28.0)
-                .center_y()
-                .child(
-                    text_button("attach", "+ File", MUTED)
-                        .on_press(|s: &mut State, tx: &mut Tx| s.attach_files(tx)),
-                )
-                .child(el().grow(1.0))
-                .child(
-                    text_button("sketch", "Sketch", MUTED).on_press(|s: &mut State| {
-                        if s.sketch_window_open {
-                            s.open_sketch_window();
-                        } else {
-                            s.drawing_open = true;
-                        }
-                    }),
-                )
-                .child(el().w(8.0))
-                .child(
-                    el().key("save")
-                        .role("button")
-                        .label("Save note")
-                        .radius(6.0)
-                        .px(8.0)
-                        .py(4.0)
-                        .fill(c(ACCENT))
-                        .hover_fill(c("#0066d6"))
-                        .on_press(|s: &mut State, tx: &mut Tx| s.save_note(tx))
-                        .child(text("Save ↵").font(type_::LABEL).color(Color::WHITE)),
-                ),
+                .pt(8.0)
+                .gap(6.0)
+                .child(el().w_full().h(1.0).fill(c("#000000").alpha(0.07)))
+                .child(toolbar_row),
         );
     if s.animations {
         toolbar_wrap = toolbar_wrap
@@ -4053,7 +4178,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let mut composer_card = el()
         .key("composer-card")
         .w_full()
-        .min_h(60.0)
         .radius(GLASS_PILL_RADIUS)
         .clip_rounded(GLASS_PILL_RADIUS)
         .child(glass_fill(
@@ -4062,7 +4186,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             0.02,
             0.72,
         ))
-        .child(el().w_full().px(12.0).py(10.0).child(composer_col))
+        .child(el().w_full().px(10.0).py(9.0).child(composer_col))
         .child(composer_highlight)
         .child(composer_outline);
     if s.drop_hover && !s.drawing_open {
@@ -4833,6 +4957,13 @@ mod tests {
         assert_eq!(img.name, "Pasted image.png");
         assert_eq!(s.pending.len(), 2);
         assert_eq!(s.status, "Image attached.");
+
+        // Removing a single pending attachment leaves the rest intact.
+        s.remove_pending(&img.id);
+        assert_eq!(s.pending.len(), 1);
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2.0 KB");
+        assert_eq!(format_bytes(3 * 1024 * 1024), "3.0 MB");
     }
 
     #[test]
