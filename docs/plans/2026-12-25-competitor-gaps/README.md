@@ -1,13 +1,13 @@
 # Competitor gap features - execution plan set
 
 Date: 2026-12-25
-Baseline: `main` at `0036891` (OpenCopper 0.3.7 + redesigned README)
+Baseline: `main` at `0036891` (Honcha 0.3.7 + redesigned README)
 Executor: Muse Ember 1.1 Free (`opencode/muse-ember-1.1-free`) in an isolated worktree
 Owner: parent agent (review, integration, release)
 
 ## Why these three work packages
 
-These close the highest-impact functional gaps competitors document, without changing OpenCopper's local-first product promise:
+These close the highest-impact functional gaps competitors document, without changing Honcha's local-first product promise:
 
 1. **WP1: Drag reorder and move notes between sections by drag** (`wp1-drag-reorder.md`)
    - Competitors: Cooper, Coffer, Carbon.
@@ -16,7 +16,7 @@ These close the highest-impact functional gaps competitors document, without cha
 3. **WP3: Sketch text, line, arrow, and eraser** (`wp3-sketch-tools.md`)
    - Competitors: Cooper, and the original Copper drawing update.
 
-Suggested execution order: WP1 -> WP2 -> WP3. All touch `apps/opencopper/src/main.rs`; WP1 and WP2 also touch `src/model.rs`. One agent, sequential, one commit per package, avoids merge conflicts.
+Suggested execution order: WP1 -> WP2 -> WP3. All touch `apps/honcha/src/main.rs`; WP1 and WP2 also touch `src/model.rs`. One agent, sequential, one commit per package, avoids merge conflicts.
 
 ## Explicitly out of scope for this pass
 
@@ -49,12 +49,12 @@ Record these as remaining follow-ups in the final report, not as code changes.
   - Main window default size is 360x640; sketch shared window is 720x560. Nothing may clip or overflow at those sizes.
   - Preserve existing element keys used by scripts/tests (`composer`, `composer-card`, `composer-toolbar`, `attach`, `save`, `search`, `settings-button`, `note/<id>`, `file/<id>`, `tool-pen`, `tool-box`, `tool-ellipse`, `tool-undo`, `tool-reset-view`, `sketch-canvas`, `attach-sketch`, `copy-sketch`). Add new keys clearly.
   - Keep interactive controls accessible: `role("button")`, `label(...)` on new buttons; do not make text inputs unreachable.
-- **Safety:** never touch the real user data dir, Windows registry wallpaper, or desktop overlays. Use a temp/scratch `OPENCOPPER_DATA_DIR` for every snapshot/script run. Do not run fullscreen forms or change system settings.
+- **Safety:** never touch the real user data dir, Windows registry wallpaper, or desktop overlays. Use a temp/scratch `HONCHA_DATA_DIR` for every snapshot/script run. Do not run fullscreen forms or change system settings.
 - **Verification ladder (run and report command + result):**
   1. `cargo fmt --check`
   2. `cargo clippy --workspace --all-targets --locked -- -D warnings`
   3. `cargo test --workspace --locked`
-  4. `cargo build -p opencopper-app --locked`
+  4. `cargo build -p honcha-app --locked`
   5. Headless visual check for each changed surface with `--snap` or `--script` against a scratch data dir. Never claim a visual change is verified without a rendered PNG or scripted data check.
 - **Commit shape:** Conventional Commits, one commit per work package after its checks pass. Keep the plan files unchanged except if a plan assumption is wrong; in that case update the plan and note the deviation in the commit body/final report.
   - Suggested: `feat: drag reorder notes within and across sections`
@@ -65,7 +65,7 @@ Record these as remaining follow-ups in the final report, not as code changes.
 ## Ember review protocol (before coding)
 
 1. Read this file and all three work package plans.
-2. Read the referenced code in `src/model.rs`, `apps/opencopper/src/main.rs`, `apps/opencopper/Cargo.toml`, and the Rune source if needed. Verify the API names and assumptions listed in each plan:
+2. Read the referenced code in `src/model.rs`, `apps/honcha/src/main.rs`, `apps/honcha/Cargo.toml`, and the Rune source if needed. Verify the API names and assumptions listed in each plan:
    - `El::on_layout_tx` / `Tx::live_only`, `El::on_drag` / `Drag` fields and whether `on_press` fires after a drag.
    - `El::on_drop_files`, `El::accepts_files`, `El::on_drop_hover`; script `drop_files` events.
    - `TextInput` / `El::on_input_paste` and root `El::on_paste_content`; `ClipboardContent::image()`, `ClipboardImage::png()`, `size()`.

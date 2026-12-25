@@ -1,4 +1,4 @@
-# Tear tests for OpenCopper
+# Tear tests for Honcha
 
 Model tests (stateful sequences against the real `Store`) and property tests
 (version parsing) using [tear](https://github.com/anomalyco/tear).

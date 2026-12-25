@@ -274,7 +274,7 @@ mod windows_impl {
     static BUSY: AtomicBool = AtomicBool::new(false);
     pub fn window_action(handle: isize, action: WindowAction) -> Result<()> {
         let hwnd = HWND(handle as *mut _);
-        ensure!(own(hwnd), "Window does not belong to OpenCopper");
+        ensure!(own(hwnd), "Window does not belong to Honcha");
         unsafe {
             let command = match action {
                 WindowAction::Minimize => SC_MINIMIZE,
@@ -1212,8 +1212,8 @@ mod windows_impl {
             let Ok(menu) = CreatePopupMenu() else {
                 return;
             };
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, w!("Show OpenCopper"));
-            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("Quit OpenCopper"));
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_SHOW, w!("Show Honcha"));
+            let _ = AppendMenuW(menu, MF_STRING, TRAY_CMD_QUIT, w!("Quit Honcha"));
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
             // Required so TrackPopupMenu dismisses on click-away and the command
@@ -1316,14 +1316,14 @@ mod windows_impl {
             let class = WNDCLASSW {
                 lpfnWndProc: Some(tray_proc),
                 hInstance: HINSTANCE(module.0),
-                lpszClassName: w!("OpenCopperTray"),
+                lpszClassName: w!("HonchaTray"),
                 ..Default::default()
             };
             RegisterClassW(&class);
             let tray_window = CreateWindowExW(
                 WINDOW_EX_STYLE::default(),
-                w!("OpenCopperTray"),
-                w!("OpenCopper tray"),
+                w!("HonchaTray"),
+                w!("Honcha tray"),
                 WINDOW_STYLE::default(),
                 0,
                 0,
@@ -1346,7 +1346,7 @@ mod windows_impl {
                 tray.hIcon = LoadIconW(Some(HINSTANCE(module.0)), PCWSTR(1 as _))
                     .or_else(|_| LoadIconW(None, IDI_APPLICATION))
                     .unwrap_or_default();
-                let tip: Vec<u16> = "OpenCopper — click to open".encode_utf16().collect();
+                let tip: Vec<u16> = "Honcha — click to open".encode_utf16().collect();
                 tray.szTip[..tip.len()].copy_from_slice(&tip);
                 let _ = Shell_NotifyIconW(NIM_ADD, &tray);
             }
@@ -1484,7 +1484,7 @@ mod windows_impl {
     }
     pub fn set_autostart(enabled: bool) -> Result<()> {
         const RUN_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-        const VALUE: &str = "OpenCopper";
+        const VALUE: &str = "Honcha";
         fn wide(s: &str) -> Vec<u16> {
             s.encode_utf16().chain(Some(0)).collect()
         }
@@ -1508,7 +1508,7 @@ mod windows_impl {
             );
             let name = wide(VALUE);
             let result = if enabled {
-                let exe = std::env::current_exe().context("Could not find OpenCopper.exe")?;
+                let exe = std::env::current_exe().context("Could not find Honcha.exe")?;
                 let command = format!("\"{}\"", exe.display());
                 let data = wide(&command);
                 let bytes: Vec<u8> = data.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1521,7 +1521,7 @@ mod windows_impl {
                 );
                 ensure!(
                     rc == windows::Win32::Foundation::ERROR_SUCCESS,
-                    "Could not add OpenCopper to Windows startup"
+                    "Could not add Honcha to Windows startup"
                 );
                 Ok(())
             } else {
@@ -1531,7 +1531,7 @@ mod windows_impl {
                 {
                     Ok(())
                 } else {
-                    bail!("Could not remove OpenCopper from Windows startup");
+                    bail!("Could not remove Honcha from Windows startup");
                 }
             };
             let _ = RegCloseKey(key);
@@ -1726,7 +1726,7 @@ mod windows_impl {
         fn native_window_commands_minimize_restore_move_and_close() {
             unsafe {
                 let instance = GetModuleHandleW(None).unwrap();
-                let class = w!("OpenCopperWindowActionCheck");
+                let class = w!("HonchaWindowActionCheck");
                 assert_ne!(
                     RegisterClassW(&WNDCLASSW {
                         hInstance: instance.into(),
@@ -1739,7 +1739,7 @@ mod windows_impl {
                 let hwnd = CreateWindowExW(
                     WINDOW_EX_STYLE(0),
                     class,
-                    w!("OpenCopper window check"),
+                    w!("Honcha window check"),
                     WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX,
                     100,
                     100,

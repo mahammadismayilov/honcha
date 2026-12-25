@@ -13,10 +13,10 @@ use std::{
 use uuid::Uuid;
 
 const HELP: &str = "\
-OpenCopper CLI and local MCP server
+Honcha CLI and local MCP server
 
 Usage:
-  opencopper-cli [--data-dir <path>] <command> [options]
+  honcha-cli [--data-dir <path>] <command> [options]
 
 Commands:
   mcp                                   Run MCP JSON-RPC 2.0 server over stdio
@@ -30,7 +30,7 @@ Commands:
                                         Live Liquid Glass tuning file for --glass-tuner
 
 Options:
-  --data-dir <path>                     Override OpenCopper data directory
+  --data-dir <path>                     Override Honcha data directory
   -h, --help                            Show this help text
   -V, --version                         Show version information
 ";
@@ -86,7 +86,7 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             write!(out, "{HELP}")?;
             return Ok(());
         } else if arg == "--version" || arg == "-V" {
-            writeln!(out, "opencopper-cli {}", env!("CARGO_PKG_VERSION"))?;
+            writeln!(out, "honcha-cli {}", env!("CARGO_PKG_VERSION"))?;
             return Ok(());
         } else {
             rest.push(arg.clone());
@@ -107,7 +107,7 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
             Ok(())
         }
         "version" => {
-            writeln!(out, "opencopper-cli {}", env!("CARGO_PKG_VERSION"))?;
+            writeln!(out, "honcha-cli {}", env!("CARGO_PKG_VERSION"))?;
             Ok(())
         }
         "mcp" => {
@@ -158,10 +158,10 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                     bail!("Unexpected argument: {arg}");
                 }
             }
-            let text = text.ok_or_else(|| anyhow::anyhow!("Usage: opencopper-cli add <text>"))?;
+            let text = text.ok_or_else(|| anyhow::anyhow!("Usage: honcha-cli add <text>"))?;
             let trimmed = text.trim();
             ensure!(!trimmed.is_empty(), "Note text must not be empty");
-            let mut store = Store::open(dir).context("Could not open OpenCopper store")?;
+            let mut store = Store::open(dir).context("Could not open Honcha store")?;
             let id = Uuid::new_v4();
             let src = source.unwrap_or_else(|| "CLI".into());
             let mut target_section = Uuid::nil();
@@ -228,7 +228,7 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                     s => bail!("Unknown option: {s}"),
                 }
             }
-            let store = Store::open(dir).context("Could not open OpenCopper store")?;
+            let store = Store::open(dir).context("Could not open Honcha store")?;
             let section_filter = match section.as_deref() {
                 Some(name) => Some(
                     store
@@ -286,11 +286,10 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                     bail!("Unexpected argument: {arg}");
                 }
             }
-            let query =
-                query.ok_or_else(|| anyhow::anyhow!("Usage: opencopper-cli search <query>"))?;
+            let query = query.ok_or_else(|| anyhow::anyhow!("Usage: honcha-cli search <query>"))?;
             let needle = query.trim().to_lowercase();
             ensure!(!needle.is_empty(), "Search query must not be empty");
-            let store = Store::open(dir).context("Could not open OpenCopper store")?;
+            let store = Store::open(dir).context("Could not open Honcha store")?;
             let notes: Vec<Value> = store
                 .data
                 .notes
@@ -341,8 +340,8 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                 }
             }
             let id_arg =
-                id_arg.ok_or_else(|| anyhow::anyhow!("Usage: opencopper-cli done <id-prefix>"))?;
-            let mut store = Store::open(dir).context("Could not open OpenCopper store")?;
+                id_arg.ok_or_else(|| anyhow::anyhow!("Usage: honcha-cli done <id-prefix>"))?;
+            let mut store = Store::open(dir).context("Could not open Honcha store")?;
             let id = store.resolve_note(&id_arg)?;
             let done = !undo;
             store.set_done(id, done)?;
@@ -380,9 +379,9 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                     bail!("Unexpected argument: {arg}");
                 }
             }
-            let id_arg = id_arg
-                .ok_or_else(|| anyhow::anyhow!("Usage: opencopper-cli delete <id-prefix>"))?;
-            let mut store = Store::open(dir).context("Could not open OpenCopper store")?;
+            let id_arg =
+                id_arg.ok_or_else(|| anyhow::anyhow!("Usage: honcha-cli delete <id-prefix>"))?;
+            let mut store = Store::open(dir).context("Could not open Honcha store")?;
             let id = store.resolve_note(&id_arg)?;
             store.delete_note(id)?;
             if as_json {
@@ -400,7 +399,7 @@ pub fn run_with_writer(args: Vec<String>, out: &mut impl Write) -> Result<()> {
                     s => bail!("Unknown option: {s}"),
                 }
             }
-            let store = Store::open(dir).context("Could not open OpenCopper store")?;
+            let store = Store::open(dir).context("Could not open Honcha store")?;
             let sections = sections_json(&store);
             if as_json {
                 write_json(out, &Value::Array(sections))?;
@@ -490,7 +489,7 @@ fn glass_command(dir: &std::path::Path, tail: &[&str], out: &mut impl Write) -> 
     }
 }
 
-/// Runs the OpenCopper CLI, writing standard output to stdout.
+/// Runs the Honcha CLI, writing standard output to stdout.
 pub fn run(args: impl IntoIterator<Item = String>) -> Result<()> {
     let stdout = io::stdout();
     let mut out = stdout.lock();
@@ -572,7 +571,7 @@ mod tests {
     fn cli_help_and_version_and_errors() {
         let mut help = Vec::new();
         run_with_writer(vec!["--help".into()], &mut help).unwrap();
-        assert!(String::from_utf8(help).unwrap().contains("opencopper-cli"));
+        assert!(String::from_utf8(help).unwrap().contains("honcha-cli"));
 
         let mut ver = Vec::new();
         run_with_writer(vec!["--version".into()], &mut ver).unwrap();

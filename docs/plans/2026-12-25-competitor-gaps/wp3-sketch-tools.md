@@ -1,7 +1,7 @@
 # WP3: Sketch text, line, arrow, and eraser
 
-Baseline files: `apps/opencopper/src/main.rs`, `apps/opencopper/Cargo.toml`, `Cargo.lock`, `README.md`.
-Dependency change allowed: add direct `ab_glyph = "0.2.32"` to `apps/opencopper/Cargo.toml` (already present in `Cargo.lock` as a transitive dependency; verify same version, run `cargo check --workspace` to update the lock entry for the app crate, then ensure `--locked` builds pass). Do not add a network service or shell-out.
+Baseline files: `apps/honcha/src/main.rs`, `apps/honcha/Cargo.toml`, `Cargo.lock`, `README.md`.
+Dependency change allowed: add direct `ab_glyph = "0.2.32"` to `apps/honcha/Cargo.toml` (already present in `Cargo.lock` as a transitive dependency; verify same version, run `cargo check --workspace` to update the lock entry for the app crate, then ensure `--locked` builds pass). Do not add a network service or shell-out.
 
 ## Goal
 
@@ -16,7 +16,7 @@ Keep the existing draft persistence (`sketch-draft.json`), pan/zoom/wheel/pinch 
 
 ## Current implementation
 
-- `Tool { Pen, Box, Ellipse }` and `Stroke { points: Vec<(f32,f32)>, color: u32, tool: Tool }` in `apps/opencopper/src/main.rs:153-170`.
+- `Tool { Pen, Box, Ellipse }` and `Stroke { points: Vec<(f32,f32)>, color: u32, tool: Tool }` in `apps/honcha/src/main.rs:153-170`.
 - `Sketch` holds `strokes`, `tool`, `color`, view `pan`/`zoom`, and ephemeral `pan_start`, `view_size`, `active`; persisted JSON via `serde`.
 - `path_points(&Stroke) -> Vec<(f32,f32)>` (lines 318-342) produces normalized coordinates (0..1 = 960x640 export frame): Pen returns its points, Box returns 5 corners, Ellipse returns 64 sampled points.
 - `Sketch::raster()` (lines 237-278) paints a white 960x640 `image::RgbaImage` by drawing 5px-radius dots along path segments. `Sketch::png()`/`rgba()` export it. `Sketch::shape()` (lines 280-306) builds a Rune `Shape` stroke for canvas display (`shape.stroke(scaled, 7.0, color)`, `.view_box(960, 640)`).
@@ -112,7 +112,7 @@ fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize>
   - `cancel_sketch_text(&mut self)`: clear edit/anchor.
   - Text tool interactions: canvas primary press on Phase::Down commits any pending label and places a new anchor at clicked world point; Phase::Move/Up do not draw. Switching tool away from Text via `tool_button` commits pending text first. `attach_sketch`, `copy_sketch_image`, `open_sketch_window`, closing sketch (`drawing_open = false` handlers/popout) must call commit first so typed text is not lost. Escape while editing cancels if easy; at minimum `on_submit` (Enter) and clicking elsewhere commit; report exact behavior. `.single_line()` prevents newlines; keep labels single-line.
 - PNG export text rasterization:
-  - Add `ab_glyph = "0.2.32"` to `apps/opencopper/Cargo.toml` (already in `Cargo.lock`; verify version with `cargo check --workspace`). Load a system font lazily/once per export: try `C:\Windows\Fonts\segoeui.ttf`, then `C:\Windows\Fonts\arial.ttf` (or generic fallback if missing). Use `ab_glyph::{FontVec, Font, ScaleFont, PxScale, point}`.
+  - Add `ab_glyph = "0.2.32"` to `apps/honcha/Cargo.toml` (already in `Cargo.lock`; verify version with `cargo check --workspace`). Load a system font lazily/once per export: try `C:\Windows\Fonts\segoeui.ttf`, then `C:\Windows\Fonts\arial.ttf` (or generic fallback if missing). Use `ab_glyph::{FontVec, Font, ScaleFont, PxScale, point}`.
   - For each effective Text stroke, scale font to pixel size `font_px = font_size * 640.0` (default font_size 0.055 -> ~35px, a readable label on 960x640), baseline at anchor pixel `(wx * 960, wy * 640 + ascent)`, rasterize each glyph and alpha-blend `stroke.color` into the RGBA image over white/previous strokes; support ASCII and common Unicode present in the font; if a glyph is missing (`glyph_id == 0`) still advance or fall back; never panic on missing font file (if font cannot load, skip text in raster and return? Better: ensure export includes text in normal Windows environment; test with the system font and report). Note the existing raster uses straight RGBA white background; draw text in `effective_stroke_indices` order so erasers/text layering is respected.
   - Clamp decoded text size/width? Labels are single-line; cap input length (e.g., 200 chars) or clip to export frame naturally by pixel bounds check. Avoid out-of-bounds writes; guard negative/outside pixels.
 - Canvas pointer mapping: keep existing clamp/persist logic. For Text tool, on Phase::Down compute point from `d.x/d.y` like current code and call a State method (needs `tx` to focus) instead of `sketch.down`. For Eraser/Line/Arrow, use existing down/moved/Up flow; `moved` appends points, which is fine for eraser and line/arrow (first/last used). On Phase::Up for Text do nothing. On pointer Down with Text, ensure `text_edit` has focus.
@@ -124,10 +124,10 @@ fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize>
 
 ## Tests and verification
 
-Unit tests in `apps/opencopper/src/main.rs` `#[cfg(test)] mod tests`:
+Unit tests in `apps/honcha/src/main.rs` `#[cfg(test)] mod tests`:
 
 1. `sketch_line_and_arrow_segments_render`: build Sketch with Line + Arrow (and Pen), assert `stroke_segments` yields expected shapes (arrow has 3 polylines), raster has non-white pixels along shaft and arrowhead area; no NaN on zero-length arrow.
-2. `sketch_text_rasterizes_into_png`: add a Text stroke ("Hi" or "OpenCopper") and assert `png()` decodes, contains colored pixels inside the expected label bounds, and does not panic; test with color 0xad653f. If system font missing in some environment, skip only the pixel assertion with a clear message; Windows CI has Segoe UI/Arial.
+2. `sketch_text_rasterizes_into_png`: add a Text stroke ("Hi" or "Honcha") and assert `png()` decodes, contains colored pixels inside the expected label bounds, and does not panic; test with color 0xad653f. If system font missing in some environment, skip only the pixel assertion with a clear message; Windows CI has Segoe UI/Arial.
 3. `sketch_eraser_removes_only_prior_strokes_and_undo_restores`: strokes A, B, eraser touching A, then stroke C after eraser; assert effective indices exclude A, include B and C; popping eraser (Undo) restores A; eraser touching Text removes text; raster pixel at erased location becomes white while later stroke remains visible.
 4. `sketch_draft_json_backwards_compatible`: deserialize old JSON (Pen/Box/Ellipse without new fields) into Sketch; tool/points preserved, new fields default; new Line/Arrow/Text/Eraser serialize and reload.
 5. Existing `sketch_draft_persists_as_vector_json` and `sketch_png_contains_the_drawing` continue passing (update struct literals if needed).

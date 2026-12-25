@@ -4,14 +4,14 @@ fn main() {
 }
 #[cfg(windows)]
 fn main() {
-    use opencopper::native::Native;
+    use honcha::native::Native;
     let args: Vec<_> = std::env::args().collect();
     if args
         .get(1)
         .is_some_and(|arg| arg == "--capture-selection" || arg == "--capture-clipboard-selection")
     {
         let uia = args[1] == "--capture-selection";
-        match std::env::var("OPENCOPPER_CAPTURE_TEST_FAILURE").as_deref() {
+        match std::env::var("HONCHA_CAPTURE_TEST_FAILURE").as_deref() {
             Ok("crash") if uia => std::process::exit(123),
             Ok("hang") if uia => std::thread::sleep(std::time::Duration::from_secs(30)),
             Ok("heap") if uia => unsafe {
@@ -30,17 +30,15 @@ fn main() {
         fixture::run(&args[2]);
         return;
     }
-    if std::env::var_os("OPENCOPPER_INTERACTIVE_TESTS").is_none() {
-        println!(
-            "SKIP: set OPENCOPPER_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run."
-        );
+    if std::env::var_os("HONCHA_INTERACTIVE_TESTS").is_none() {
+        println!("SKIP: set HONCHA_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run.");
         return;
     }
     fixture::check();
 }
 #[cfg(windows)]
 mod fixture {
-    use opencopper::native::Native;
+    use honcha::native::Native;
     use std::{
         process::{Command, Stdio},
         time::{Duration, Instant},
@@ -189,7 +187,7 @@ mod fixture {
         let temporary = tempfile::tempdir().unwrap();
         let metadata = temporary.path().join("source.txt");
         let exe = std::env::current_exe().unwrap();
-        let app_exe = std::env::var_os("OPENCOPPER_CAPTURE_APP_EXE")
+        let app_exe = std::env::var_os("HONCHA_CAPTURE_APP_EXE")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| exe.clone());
         let mut source = Command::new(&exe)
@@ -237,15 +235,15 @@ mod fixture {
             assert!(Native::capture_from_window(&app_exe, handle, Duration::from_secs(8)).is_err());
             assert_eq!(text(), "clipboard sentinel");
             println!("PASS: empty selection reports an error without replacing the clipboard");
-            std::env::set_var("OPENCOPPER_CAPTURE_TEST_FAILURE", "crash");
+            std::env::set_var("HONCHA_CAPTURE_TEST_FAILURE", "crash");
             assert!(Native::capture_from_window(&exe, handle, Duration::from_secs(8)).is_err());
             println!("PASS: worker process failure is contained by the parent");
-            std::env::set_var("OPENCOPPER_CAPTURE_TEST_FAILURE", "hang");
+            std::env::set_var("HONCHA_CAPTURE_TEST_FAILURE", "hang");
             let started = Instant::now();
             assert!(Native::capture_from_window(&exe, handle, Duration::from_millis(150)).is_err());
             assert!(started.elapsed() < Duration::from_secs(5));
             println!("PASS: hung worker is terminated within the capture timeout");
-            std::env::remove_var("OPENCOPPER_CAPTURE_TEST_FAILURE");
+            std::env::remove_var("HONCHA_CAPTURE_TEST_FAILURE");
             SendMessageW(hwnd, 0x00B1, Some(WPARAM(0)), Some(LPARAM(-1)));
             assert_eq!(
                 Native::capture_from_window(&app_exe, handle, Duration::from_secs(8))
@@ -254,7 +252,7 @@ mod fixture {
                 SAMPLE
             );
             println!("PASS: another capture succeeds after worker failure and timeout");
-            std::env::set_var("OPENCOPPER_CAPTURE_TEST_FAILURE", "heap");
+            std::env::set_var("HONCHA_CAPTURE_TEST_FAILURE", "heap");
             assert_eq!(
                 Native::capture_from_window(&exe, handle, Duration::from_secs(8))
                     .unwrap()
@@ -265,7 +263,7 @@ mod fixture {
             println!(
                 "PASS: UI Automation heap fault recovers in a fresh clipboard helper with rich formats restored"
             );
-            std::env::set_var("OPENCOPPER_CAPTURE_TEST_FAILURE", "both_heap");
+            std::env::set_var("HONCHA_CAPTURE_TEST_FAILURE", "both_heap");
             let error =
                 Native::capture_from_window(&exe, handle, Duration::from_secs(8)).unwrap_err();
             assert!(error.to_string().contains("clipboard capture failed"));
@@ -273,7 +271,7 @@ mod fixture {
             println!(
                 "PASS: a clipboard helper fault is contained without retrying or altering the clipboard"
             );
-            std::env::set_var("OPENCOPPER_CAPTURE_TEST_FAILURE", "hang");
+            std::env::set_var("HONCHA_CAPTURE_TEST_FAILURE", "hang");
             let started = Instant::now();
             assert_eq!(
                 Native::capture_from_window(&exe, handle, Duration::from_secs(8))
@@ -283,7 +281,7 @@ mod fixture {
             );
             assert!(started.elapsed() < Duration::from_secs(8));
             check_rich_clipboard(rich_format);
-            std::env::remove_var("OPENCOPPER_CAPTURE_TEST_FAILURE");
+            std::env::remove_var("HONCHA_CAPTURE_TEST_FAILURE");
             println!("PASS: a stalled UI Automation query falls back within the overall timeout");
         });
         let _ = source.kill();

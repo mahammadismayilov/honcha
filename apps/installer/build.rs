@@ -5,28 +5,28 @@ fn main() {
     let resources = manifest_dir.join("../../resources/windows");
     println!(
         "cargo:rerun-if-changed={}",
-        resources.join("opencopper.manifest").display()
+        resources.join("honcha.manifest").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
-        resources.join("opencopper.rc").display()
+        resources.join("honcha.rc").display()
     );
     println!(
         "cargo:rerun-if-changed={}",
-        resources.join("opencopper.ico").display()
+        resources.join("honcha.ico").display()
     );
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_resource::compile_for(
-            "../../resources/windows/opencopper.rc",
-            ["opencopper-setup"],
+            "../../resources/windows/honcha.rc",
+            ["honcha-setup"],
             embed_resource::ParamsIncludeDirs([resources.clone()]),
         )
         .manifest_required()
         .expect("Could not embed the Windows app icon");
-        let manifest = resources.join("opencopper.manifest");
-        println!("cargo:rustc-link-arg-bin=opencopper-setup=/MANIFEST:EMBED,ID=1");
+        let manifest = resources.join("honcha.manifest");
+        println!("cargo:rustc-link-arg-bin=honcha-setup=/MANIFEST:EMBED,ID=1");
         println!(
-            "cargo:rustc-link-arg-bin=opencopper-setup=/MANIFESTINPUT:{}",
+            "cargo:rustc-link-arg-bin=honcha-setup=/MANIFESTINPUT:{}",
             manifest.display()
         );
     }

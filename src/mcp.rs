@@ -84,7 +84,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "list_sections",
-            "description": "List all OpenCopper sections with active flag and note counts.",
+            "description": "List all Honcha sections with active flag and note counts.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -93,7 +93,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "list_notes",
-            "description": "List notes in OpenCopper, optionally filtered by section.",
+            "description": "List notes in Honcha, optionally filtered by section.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -136,7 +136,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "add_note",
-            "description": "Create a new note in OpenCopper.",
+            "description": "Create a new note in Honcha.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -508,7 +508,7 @@ pub fn handle_message(store: &mut Store, line: &str) -> Option<String> {
                     "tools": {}
                 },
                 "serverInfo": {
-                    "name": "opencopper",
+                    "name": "honcha",
                     "version": env!("CARGO_PKG_VERSION"),
                 }
             }),
@@ -609,7 +609,7 @@ fn read_bounded_line(
 
 /// Runs the local-first MCP JSON-RPC 2.0 server over stdin/stdout until EOF.
 pub fn run_stdio(data_dir: PathBuf) -> Result<()> {
-    let mut store = Store::open(data_dir).context("Could not open OpenCopper store")?;
+    let mut store = Store::open(data_dir).context("Could not open Honcha store")?;
     let stdin = io::stdin();
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -675,7 +675,7 @@ mod tests {
             json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
         );
         assert_eq!(init["result"]["protocolVersion"], "2024-11-05");
-        assert_eq!(init["result"]["serverInfo"]["name"], "opencopper");
+        assert_eq!(init["result"]["serverInfo"]["name"], "honcha");
         assert_eq!(
             init["result"]["serverInfo"]["version"],
             env!("CARGO_PKG_VERSION")

@@ -1,16 +1,16 @@
 [package]
-name = "opencopper"
-version = "0.4.1"
+name = "honcha"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
 description = "A native, local Windows prompt backlog and scratchpad"
 
 # The lib crate (model + Win32 native layer) stays on windows 0.61; the
-# Rune app in apps/opencopper anchors its own windows 0.62.2 copy for
+# Rune app in apps/honcha anchors its own windows 0.62.2 copy for
 # wgpu-hal/gpu-allocator. See DECISIONS.md.
 [workspace]
-members = ["apps/opencopper", "apps/installer"]
-default-members = ["apps/opencopper"]
+members = ["apps/honcha", "apps/installer"]
+default-members = ["apps/honcha"]
 
 [dependencies]
 anyhow = "1"
@@ -40,8 +40,8 @@ lto = false
 codegen-units = 16
 
 [[bin]]
-name = "opencopper-cli"
-path = "src/bin/opencopper_cli.rs"
+name = "honcha-cli"
+path = "src/bin/honcha_cli.rs"
 
 [[test]]
 name = "windows-capture"
@@ -54,7 +54,7 @@ path = "tests/windows_panel.rs"
 harness = false
 
 # Rune's forks, pinned to the same rev as the rune dependency in
-# apps/opencopper. Patches only take effect from the workspace root.
+# apps/honcha. Patches only take effect from the workspace root.
 # Re-check this list against Rune's root Cargo.toml on every rev bump.
 [patch.crates-io]
 winit = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }

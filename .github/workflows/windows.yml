@@ -28,10 +28,10 @@ jobs:
         run: ./scripts/build-windows.ps1
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenCopper-windows-x64
+          name: Honcha-windows-x64
           path: |
-            dist/OpenCopper-windows-x64.zip
-            dist/OpenCopper-Setup-*.exe
+            dist/Honcha-windows-x64.zip
+            dist/Honcha-Setup-*.exe
           if-no-files-found: error
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -42,19 +42,19 @@ jobs:
           $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
           $tag = "${{ github.ref_name }}"
           if ($tag -ne "v$version") { throw "Tag $tag does not match Cargo.toml version $version." }
-          $zipHash = (Get-FileHash dist\OpenCopper-windows-x64.zip -Algorithm SHA256).Hash
+          $zipHash = (Get-FileHash dist\Honcha-windows-x64.zip -Algorithm SHA256).Hash
           $prev = (git tag --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
           $range = if ($prev) { "$prev..$tag" } else { $tag }
           $commits = (git log --no-merges --pretty=format:'- %s' $range) -join "`n"
           $notes = @"
-          OpenCopper $version
+          Honcha $version
 
           $commits
 
-          - Asset: OpenCopper-Setup-$version.exe (custom Rune installer, --auto silent upgrade)
-          - Asset: OpenCopper-windows-x64.zip (portable, SHA256 $zipHash)
+          - Asset: Honcha-Setup-$version.exe (custom Rune installer, --auto silent upgrade)
+          - Asset: Honcha-windows-x64.zip (portable, SHA256 $zipHash)
 
           On earlier versions: click the Update pill or run the $version installer to upgrade in place.
           "@
           Set-Content -Path release-notes.md -Value $notes -Encoding utf8
-          gh release create $tag dist\OpenCopper-Setup-$version.exe dist\OpenCopper-windows-x64.zip --title "OpenCopper $version" --notes-file release-notes.md --verify-tag
+          gh release create $tag dist\Honcha-Setup-$version.exe dist\Honcha-windows-x64.zip --title "Honcha $version" --notes-file release-notes.md --verify-tag

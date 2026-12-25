@@ -3,8 +3,8 @@
 Date: 2026-12-25
 Baseline: `main` at `3444c01` (includes the plan set at `0036891` ancestors)
 Reviewer: Muse Ember 1.1 Free, isolated worktree
-Method: read all four plan files, `src/model.rs`, `apps/opencopper/src/main.rs`,
-`apps/opencopper/Cargo.toml`, `Cargo.lock`, and the pinned Rune sources at
+Method: read all four plan files, `src/model.rs`, `apps/honcha/src/main.rs`,
+`apps/honcha/Cargo.toml`, `Cargo.lock`, and the pinned Rune sources at
 rev `e681c9bdcabc960e3ccd29338b5afae8958d259e` under the cargo git checkout.
 
 ## Verdict
@@ -73,7 +73,7 @@ in the sketch panel.
 - The `image` crate in `Cargo.lock` is 0.25.10 and already carries `gif`,
   `image-webp`, and `zune-jpeg` dependencies through Rune's `rune-image`
   feature unification. Enabling `jpeg`, `gif`, `webp`, `bmp` in
-  `apps/opencopper/Cargo.toml` for WP2 should not require new crates beyond
+  `apps/honcha/Cargo.toml` for WP2 should not require new crates beyond
   what the lock already contains; `cargo check --workspace` will confirm and
   update the lock entry for the app crate only.
 
@@ -112,7 +112,7 @@ in the sketch panel.
 7. WP2 decode guard: `image::load_from_memory` needs the format features
    enabled in the app crate; relying on Rune's feature unification alone
    would be fragile. Enable `jpeg`, `gif`, `webp`, `bmp` explicitly in
-   `apps/opencopper/Cargo.toml` as the plan allows. Dimension pre-check via
+   `apps/honcha/Cargo.toml` as the plan allows. Dimension pre-check via
    `ImageReader::with_format(...).into_dimensions()` where practical; the
    64 MP cap and error-to-`None` fallback stay as planned.
 8. WP2 root paste: `on_paste_content` on the root handles paste when no text

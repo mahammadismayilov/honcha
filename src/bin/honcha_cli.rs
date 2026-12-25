@@ -11,7 +11,7 @@ fn main() -> ExitCode {
             }
         }
     }
-    match opencopper::cli::run(args) {
+    match honcha::cli::run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");

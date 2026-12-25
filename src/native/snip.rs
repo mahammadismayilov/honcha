@@ -668,7 +668,7 @@ mod windows_snip {
         let module = unsafe { GetModuleHandleW(None) }.context("Could not get module handle")?;
         let instance = HINSTANCE(module.0);
         let seq = CLASS_SEQ.fetch_add(1, Ordering::Relaxed);
-        let class_name: Vec<u16> = format!("OpenCopperSnipOverlay_{seq}\0")
+        let class_name: Vec<u16> = format!("HonchaSnipOverlay_{seq}\0")
             .encode_utf16()
             .collect();
         let cursor = unsafe { LoadCursorW(None, IDC_CROSS) }.ok();
@@ -691,7 +691,7 @@ mod windows_snip {
             CreateWindowExW(
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 PCWSTR(class_name.as_ptr()),
-                w!("OpenCopper Snip"),
+                w!("Honcha Snip"),
                 WS_POPUP | WS_VISIBLE,
                 vx,
                 vy,

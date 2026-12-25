@@ -1,6 +1,6 @@
 # WP1: Drag reorder and move notes between sections by drag
 
-Baseline files: `src/model.rs`, `apps/opencopper/src/main.rs`, `README.md`
+Baseline files: `src/model.rs`, `apps/honcha/src/main.rs`, `README.md`
 No new dependencies.
 
 ## Goal
@@ -10,9 +10,9 @@ Let a user drag a single note card to reorder it within its section or drop it i
 ## Current state
 
 - Order is the order of `Data.notes: Vec<Note>` (`src/model.rs`). `State::visible()`
-  (`apps/opencopper/src/main.rs` around line 520-575) iterates `notes` in order and groups indices by `note.section_id`. Within each section, visible order is therefore the relative order of those notes in the global vector.
+  (`apps/honcha/src/main.rs` around line 520-575) iterates `notes` in order and groups indices by `note.section_id`. Within each section, visible order is therefore the relative order of those notes in the global vector.
 - `Store::change` clones, validates, persists atomically, and keeps `notes.json.bak` (`src/model.rs:368`).
-- Notes render in `notes_view` (`apps/opencopper/src/main.rs:2970-3018`) using `note_card(...)` (`note_card` ends around line 1713). Cards are keyed `note/{id}`. `note_card` currently handles `.on_press` (selection) and `.on_secondary_press` (context menu), plus children for checkbox, markdown, and attachment chips.
+- Notes render in `notes_view` (`apps/honcha/src/main.rs:2970-3018`) using `note_card(...)` (`note_card` ends around line 1713). Cards are keyed `note/{id}`. `note_card` currently handles `.on_press` (selection) and `.on_secondary_press` (context menu), plus children for checkbox, markdown, and attachment chips.
 - Moving selected notes already exists via the context menu (`State::move_selected`, around line 726). It only changes `section_id`, not order.
 - Rune `El::on_layout` / `El::on_layout_tx` reports `[x, y, w, h]` in window points after scrolling; `Tx::live_only()` can cache layout without triggering a re-render. `El::on_drag` gives `Drag { phase, x, y, w, h, start_x, start_y, dx, dy, ... }`; `x/y` are element-local, `dx/dy` are pointer travel in window points since press. Verify exact behavior in the Rune source before coding.
 
@@ -128,14 +128,14 @@ Add tests to the existing `#[cfg(test)] mod tests`:
 
 ### Headless UI verification
 
-- Create a scratch data dir with two sections and four notes with fixed UUIDs (for example copy the README demo `notes.json` structure). Use `$env:OPENCOPPER_DATA_DIR` pointing to it.
+- Create a scratch data dir with two sections and four notes with fixed UUIDs (for example copy the README demo `notes.json` structure). Use `$env:HONCHA_DATA_DIR` pointing to it.
 - Use Rune `--script` with `drag` events (`{"t":..,"type":"drag","key":"note/<id>","to":"note/<id2>","dur":0.4}`) on `--window main` and snapshot before/after; verify `notes.json` order after the scripted drag. Also try dragging to `section/<uuid>` for cross-section if script keys allow; otherwise verify cross-section with a script coordinate drop and model tests. Report exact script and result.
 - Render `--snap` of the main window after the move to confirm no layout breakage.
 - Confirm existing actions still work in the same script or separate checks: click note selects, checkbox still toggles, context move menu still compiles/works, links/attachments still clickable.
 
 ### Required command results
 
-Run and record: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build -p opencopper-app --locked`, plus the headless script/snapshot evidence.
+Run and record: `cargo fmt --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked`, `cargo build -p honcha-app --locked`, plus the headless script/snapshot evidence.
 
 ## Acceptance criteria
 
@@ -144,4 +144,4 @@ Run and record: `cargo fmt --check`, `cargo clippy --workspace --all-targets --l
 - Insertion target is visibly rendered while dragging (verified in snapshot or scripted capture; if headless cannot capture mid-drag, capture a frame during the drag or report the limitation honestly).
 - Existing click selection, Ctrl-click multi-select, checkbox toggle, link/attachment click, and context-menu move still work.
 - No schema/version bump; old `notes.json` and backups still load.
-- All checks pass and README has a bullet mentioning drag reorder / drag between sections under Why OpenCopper.
+- All checks pass and README has a bullet mentioning drag reorder / drag between sections under Why Honcha.

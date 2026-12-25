@@ -1,10 +1,10 @@
-//! OpenCopper custom installer (Rune UI).
+//! Honcha custom installer (Rune UI).
 //!
-//! Single-window wizard with OpenCopper styling: Welcome -> Options ->
+//! Single-window wizard with Honcha styling: Welcome -> Options ->
 //! Installing (per-step progress) -> Done, plus an `--uninstall` mode.
-//! The app payload (OpenCopper.exe) is embedded at compile time from
-//! `payload/OpenCopper.exe` (staged by scripts/build-windows.ps1).
-//! Installs per-user to %LOCALAPPDATA%\Programs\OpenCopper — no admin
+//! The app payload (Honcha.exe) is embedded at compile time from
+//! `payload/Honcha.exe` (staged by scripts/build-windows.ps1).
+//! Installs per-user to %LOCALAPPDATA%\Programs\Honcha — no admin
 //! rights needed. Uninstall never touches the user's notes data dir.
 
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
@@ -16,13 +16,11 @@ use rune::{
 };
 use std::path::{Path, PathBuf};
 
-static PAYLOAD_EXE: &[u8] = include_bytes!(concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/payload/OpenCopper.exe"
-));
+static PAYLOAD_EXE: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/Honcha.exe"));
 static PAYLOAD_CLI_EXE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/payload/opencopper-cli.exe"
+    "/payload/honcha-cli.exe"
 ));
 static README_TEXT: &str = include_str!("../../../README.md");
 static LICENSE_TEXT: &str = include_str!("../../../LICENSE");
@@ -79,16 +77,16 @@ struct State {
 
 fn default_install_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Programs").join("OpenCopper");
+        return PathBuf::from(local).join("Programs").join("Honcha");
     }
     if let Ok(profile) = std::env::var("USERPROFILE") {
         return PathBuf::from(profile)
             .join("AppData")
             .join("Local")
             .join("Programs")
-            .join("OpenCopper");
+            .join("Honcha");
     }
-    std::env::temp_dir().join("OpenCopper")
+    std::env::temp_dir().join("Honcha")
 }
 
 fn init_state() -> State {
@@ -107,7 +105,7 @@ fn init_state() -> State {
         // Upgrade in place when a previous install registered its location.
         read_install_location().unwrap_or_else(default_install_dir)
     };
-    let already_installed = dir.join("OpenCopper.exe").exists() || uninstall_key_exists();
+    let already_installed = dir.join("Honcha.exe").exists() || uninstall_key_exists();
     State {
         handle: None,
         page: if uninstall_mode {
@@ -139,7 +137,7 @@ fn mark_active_failed(steps: &mut [(&'static str, StepState)]) {
 
 fn install_steps() -> Vec<(&'static str, StepState)> {
     [
-        "Copying OpenCopper.exe",
+        "Copying Honcha.exe",
         "Writing documentation and licenses",
         "Creating shortcuts",
         "Registering with Windows",
@@ -204,7 +202,7 @@ impl State {
             self.status = "Installer handle unavailable.".into();
             return;
         };
-        let _ = rune::task::spawn("opencopper-install", move || {
+        let _ = rune::task::spawn("honcha-install", move || {
             let mut report = |idx: usize, st: StepState| {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     if let Some(slot) = s.steps.get_mut(idx) {
@@ -261,7 +259,7 @@ impl State {
             self.status = "Installer handle unavailable.".into();
             return;
         };
-        let _ = rune::task::spawn("opencopper-uninstall", move || {
+        let _ = rune::task::spawn("honcha-uninstall", move || {
             let mut report = |idx: usize, st: StepState| {
                 handle.update(move |s: &mut State, _tx: &mut Tx| {
                     if let Some(slot) = s.steps.get_mut(idx) {
@@ -284,7 +282,7 @@ impl State {
     }
 
     fn launch_app(&mut self, tx: &mut Tx) {
-        let exe = self.target_dir().join("OpenCopper.exe");
+        let exe = self.target_dir().join("Honcha.exe");
         let _ = std::process::Command::new(&exe).spawn();
         tx.quit();
     }
@@ -320,10 +318,10 @@ fn run_install_steps(
 ) -> Result<(), String> {
     report(0, StepState::Active);
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {dir:?}: {e}"))?;
-    write_with_retry(&dir.join("OpenCopper.exe"), PAYLOAD_EXE)
-        .map_err(|e| format!("Could not write OpenCopper.exe: {e}"))?;
-    write_with_retry(&dir.join("opencopper-cli.exe"), PAYLOAD_CLI_EXE)
-        .map_err(|e| format!("Could not write opencopper-cli.exe: {e}"))?;
+    write_with_retry(&dir.join("Honcha.exe"), PAYLOAD_EXE)
+        .map_err(|e| format!("Could not write Honcha.exe: {e}"))?;
+    write_with_retry(&dir.join("honcha-cli.exe"), PAYLOAD_CLI_EXE)
+        .map_err(|e| format!("Could not write honcha-cli.exe: {e}"))?;
     report(0, StepState::Done);
 
     report(1, StepState::Active);
@@ -342,8 +340,8 @@ fn run_install_steps(
     report(1, StepState::Done);
 
     report(2, StepState::Active);
-    let exe = dir.join("OpenCopper.exe");
-    let setup_dest = dir.join("OpenCopper-Setup.exe");
+    let exe = dir.join("Honcha.exe");
+    let setup_dest = dir.join("Honcha-Setup.exe");
     let self_exe = std::env::current_exe().unwrap_or_default();
     if self_exe != setup_dest {
         std::fs::copy(&self_exe, &setup_dest)
@@ -383,10 +381,10 @@ fn run_uninstall_steps(
 }
 
 fn remove_installed_files(dir: &Path) {
-    let setup_exe = dir.join("OpenCopper-Setup.exe");
+    let setup_exe = dir.join("Honcha-Setup.exe");
     for name in [
-        "OpenCopper.exe",
-        "opencopper-cli.exe",
+        "Honcha.exe",
+        "honcha-cli.exe",
         "README.md",
         "LICENSE",
         "THIRD_PARTY.md",
@@ -452,8 +450,8 @@ fn desktop_dir() -> PathBuf {
 
 fn shortcut_paths() -> (PathBuf, PathBuf) {
     (
-        start_menu_dir().join("OpenCopper.lnk"),
-        desktop_dir().join("OpenCopper.lnk"),
+        start_menu_dir().join("Honcha.lnk"),
+        desktop_dir().join("Honcha.lnk"),
     )
 }
 
@@ -504,8 +502,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-const UNINSTALL_SUBKEY: &str =
-    "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\OpenCopper";
+const UNINSTALL_SUBKEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Honcha";
 
 fn uninstall_key_exists() -> bool {
     use windows::Win32::System::Registry::{
@@ -604,7 +601,7 @@ fn delete_autostart_value() {
             &mut key,
         ) == windows::Win32::Foundation::ERROR_SUCCESS
         {
-            let name = wide("OpenCopper");
+            let name = wide("Honcha");
             let _ = RegDeleteValueW(key, PCWSTR(name.as_ptr()));
             let _ = RegCloseKey(key);
         }
@@ -657,8 +654,8 @@ fn write_uninstall_key(dir: &Path, setup_exe: &Path) -> anyhow::Result<()> {
             anyhow::ensure!(rc == ERROR_SUCCESS, "Could not set registry value {name}");
             Ok(())
         };
-        let exe = dir.join("OpenCopper.exe");
-        set_sz("DisplayName", "OpenCopper".into())?;
+        let exe = dir.join("Honcha.exe");
+        set_sz("DisplayName", "Honcha".into())?;
         set_sz("DisplayVersion", VERSION.into())?;
         set_sz("Publisher", "mahammadismayilov".into())?;
         set_sz("InstallLocation", dir.to_string_lossy().into_owned())?;
@@ -786,7 +783,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Welcome => {
             body = body
                 .child(el().h(18.0))
-                .child(text("OpenCopper").font(rune::tok::TextStyle::new(28.0, 600.0)).color(c(INK)))
+                .child(text("Honcha").font(rune::tok::TextStyle::new(28.0, 600.0)).color(c(INK)))
                 .child(
                     text(format!("Version {VERSION} — a native Windows companion for AI-assisted work."))
                         .font(type_::BODY)
@@ -801,7 +798,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 );
             if s.already_installed {
                 body = body.child(
-                    text("OpenCopper is already installed on this machine.")
+                    text("Honcha is already installed on this machine.")
                         .font(type_::LABEL)
                         .color(c(ACCENT)),
                 );
@@ -879,11 +876,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         Page::Installing => {
             body = body
-                .child(
-                    text("Installing OpenCopper…")
-                        .font(type_::BODY)
-                        .color(c(INK)),
-                )
+                .child(text("Installing Honcha…").font(type_::BODY).color(c(INK)))
                 .child(steps_view(s));
             if !s.status.is_empty() {
                 body = body.child(
@@ -918,7 +911,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 ),
                         )
                         .child(
-                            text("OpenCopper installed")
+                            text("Honcha installed")
                                 .font(rune::tok::TextStyle::new(20.0, 600.0))
                                 .color(c(INK)),
                         ),
@@ -933,15 +926,15 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .on_press(|_s: &mut State, tx: &mut Tx| tx.quit()),
             );
             footer_buttons.push(
-                primary_button("done-launch", "Launch OpenCopper")
+                primary_button("done-launch", "Launch Honcha")
                     .on_press(|s: &mut State, tx: &mut Tx| s.launch_app(tx)),
             );
         }
         Page::UninstallConfirm => {
             body = body
-                .child(text("Uninstall OpenCopper?").font(rune::tok::TextStyle::new(20.0, 600.0)).color(c(INK)))
+                .child(text("Uninstall Honcha?").font(rune::tok::TextStyle::new(20.0, 600.0)).color(c(INK)))
                 .child(
-                    text("This removes the app, its shortcuts, and its installer copy. Your notes and attachments in your OpenCopper data folder are kept.")
+                    text("This removes the app, its shortcuts, and its installer copy. Your notes and attachments in your Honcha data folder are kept.")
                         .font(type_::BODY)
                         .color(c(MUTED))
                         .wrap()
@@ -958,11 +951,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         Page::Uninstalling => {
             body = body
-                .child(
-                    text("Uninstalling OpenCopper…")
-                        .font(type_::BODY)
-                        .color(c(INK)),
-                )
+                .child(text("Uninstalling Honcha…").font(type_::BODY).color(c(INK)))
                 .child(steps_view(s));
             if !s.status.is_empty() {
                 body = body.child(
@@ -981,7 +970,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         Page::Uninstalled => {
             body = body
                 .child(el().h(18.0))
-                .child(text("OpenCopper uninstalled").font(rune::tok::TextStyle::new(20.0, 600.0)).color(c(INK)))
+                .child(text("Honcha uninstalled").font(rune::tok::TextStyle::new(20.0, 600.0)).color(c(INK)))
                 .child(
                     text("Your notes data was not touched. You can reinstall anytime from the setup file.")
                         .font(type_::BODY)
@@ -1028,7 +1017,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .py(14.0)
                 .gap(10.0)
                 .center_y()
-                .child(text("OpenCopper Setup").font(type_::BODY).color(c(MUTED)))
+                .child(text("Honcha Setup").font(type_::BODY).color(c(MUTED)))
                 .child(el().grow(1.0))
                 .child(
                     row()
@@ -1121,7 +1110,7 @@ fn main() {
                 s.page = Page::Options;
             }),
         ],
-        ..AppSpec::new("OpenCopper Setup", (520.0, 430.0), init_state, view)
+        ..AppSpec::new("Honcha Setup", (520.0, 430.0), init_state, view)
     };
     let app = App::new(spec);
     let handle = app.handle();

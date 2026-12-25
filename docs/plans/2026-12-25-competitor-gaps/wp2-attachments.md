@@ -1,6 +1,6 @@
 # WP2: Paste and drop attachments, image thumbnails, drag-out
 
-Baseline files: `src/model.rs`, `apps/opencopper/src/main.rs`, `apps/opencopper/Cargo.toml`, maybe `Cargo.lock`, `README.md`.
+Baseline files: `src/model.rs`, `apps/honcha/src/main.rs`, `apps/honcha/Cargo.toml`, maybe `Cargo.lock`, `README.md`.
 Dependency change allowed: enable image decoding formats in the existing `image` crate and add direct `ab_glyph` only if needed elsewhere; for this package the only expected change is `image` features.
 
 ## Goal
@@ -17,10 +17,10 @@ Keep existing `+ File` dialog, attachment open-on-click, 50 MB per-file limit, b
 ## Current state and APIs
 
 - `Store::attach(&self, file: &Path)` copies a file into `<data>/attachments/<uuid>.<ext>` with a 50 MB limit (`src/model.rs:434-459`). `Attachment { id, name, size }`. `Store::attachment_path(id)` validates id and returns the path (`src/model.rs:430`).
-- `State.pending: Vec<Attachment>` holds draft attachments; `attach_files` uses `tx.open_files` (`apps/opencopper/src/main.rs:766-783`); `attach_sketch` pushes a PNG attachment (`791-805`). `save_note` moves `pending` into the note (`587-637`).
+- `State.pending: Vec<Attachment>` holds draft attachments; `attach_files` uses `tx.open_files` (`apps/honcha/src/main.rs:766-783`); `attach_sketch` pushes a PNG attachment (`791-805`). `save_note` moves `pending` into the note (`587-637`).
 - Note cards render attachments as clickable `file/<id>` chips (`1636-1659`). Pending attachments render as plain text rows in the composer (`3086-3092`).
 - `State.cache: Option<ImageCache>` is created in `setup_cache` (`~544`); `ImageCache::rgba(w, h, rgba)` returns a `Pixels` handle used by `copy_sketch_image` (`807-819`). `ImageCache::rgba` is a reusable decoded-image handle; verify exact signature in Rune source.
-- Rune image elements: `El::pixels(&pixels)` and `El::pixels_fit(&pixels, SurfaceFit::Fit)`; `SurfaceFit` / `Pixels` are exported by `rune`. Decode attachments with the `image` crate in the app crate (already `image = { version = "0.25", default-features = false, features = ["png"] }` in `apps/opencopper/Cargo.toml`); enable `jpeg`, `gif`, `webp`, `bmp` features as needed. Update `Cargo.lock` via `cargo check --workspace`; ensure `cargo build --locked` passes.
+- Rune image elements: `El::pixels(&pixels)` and `El::pixels_fit(&pixels, SurfaceFit::Fit)`; `SurfaceFit` / `Pixels` are exported by `rune`. Decode attachments with the `image` crate in the app crate (already `image = { version = "0.25", default-features = false, features = ["png"] }` in `apps/honcha/Cargo.toml`); enable `jpeg`, `gif`, `webp`, `bmp` features as needed. Update `Cargo.lock` via `cargo check --workspace`; ensure `cargo build --locked` passes.
 - Rune paste API (verified in Rune tests):
   - On a `text_input`, `.on_input_paste(|s: &mut State, content: &ClipboardContent, tx: &mut Tx| -> bool)` is called while focused. Returning `true` consumes the paste; returning `false` lets the editor paste text. `content.image()` -> `Option<&ClipboardImage>`; `image.png()` returns PNG bytes; `image.size()` returns `(w, h)`. `content.files()` returns `&[PathBuf]`; `content.text()` returns `&str`.
   - Root `El::on_paste_content(|s, content, tx| ...)` handles paste when no text field is focused.
@@ -60,7 +60,7 @@ Tests (add to existing `src/model.rs` tests):
 4. Backup/import round-trip with an attachment added via `attach_bytes` (extend existing backup test or add one).
 5. Existing `attach` tests still pass unchanged.
 
-## App state and helpers (`apps/opencopper/src/main.rs`)
+## App state and helpers (`apps/honcha/src/main.rs`)
 
 Add to `State` (init/test_state defaults):
 
@@ -168,7 +168,7 @@ Only if core paste/drop/thumbnails pass all checks:
 ## Tests and verification
 
 - Model tests above.
-- App helper tests: add a test in `apps/opencopper/src/main.rs` `#[cfg(test)] mod tests` for `attachment_preview` / decoding path if practical: create a scratch Store with a temp PNG (encode via `image` crate in the test), verify `attachment_preview` returns Some with correct dimensions and memo caches; invalid bytes return None. `ImageCache::new(Arc::new(|| {}))` is how Rune tests construct a cache; check how to construct one in app tests (or test decode helper separately from ImageCache if needed).
+- App helper tests: add a test in `apps/honcha/src/main.rs` `#[cfg(test)] mod tests` for `attachment_preview` / decoding path if practical: create a scratch Store with a temp PNG (encode via `image` crate in the test), verify `attachment_preview` returns Some with correct dimensions and memo caches; invalid bytes return None. `ImageCache::new(Arc::new(|| {}))` is how Rune tests construct a cache; check how to construct one in app tests (or test decode helper separately from ImageCache if needed).
 - Headless scripts:
   1. Composer paste image: focus `composer` (`tap` key `composer`), script `{"t":..,"type":"paste","paste":{"png":"<scratch image>"}}`, snapshot; verify pending thumbnail key exists in `--tree` or snapshot; then tap `save`, snapshot note card with thumbnail, read `notes.json` has attachment.
   2. Composer text paste still works: paste plain text into focused composer, verify text appears (no regression from hook).
