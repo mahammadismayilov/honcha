@@ -76,39 +76,111 @@ fn glass_fill(mark: u32, radius: f32, frost: f32, veil: f32) -> El {
         .radius(radius)
 }
 
-/// Inner 1 pt highlight just inside the search pill's dark hairline.
-fn search_pill_highlight(w: f32, h: f32) -> Shape {
+/// Shared corner radius for the floating glass search bar and composer card.
+const GLASS_PILL_RADIUS: f32 = 15.0;
+
+/// Inner 1 pt specular white highlight just inside a glass pill/card's dark
+/// hairline outline. Works for both full pills (`h == 2 * radius`) and
+/// variable-height rounded cards.
+fn glass_inner_highlight(w: f32, h: f32, radius: f32) -> Shape {
     let inset = 1.5;
     if w < 8.0 || h < 8.0 {
         return Shape::new();
     }
     let iw = w - inset * 2.0;
     let ih = h - inset * 2.0;
-    let r = (ih * 0.5).min(iw * 0.5);
+    let r = (radius - inset).clamp(0.0, (iw * 0.5).min(ih * 0.5));
     let mut pts = Vec::new();
-    let n_line = 24;
-    let n_arc = 28;
-    let straight = (iw - 2.0 * r).max(0.0);
-    for i in 0..=n_line {
-        pts.push([inset + r + straight * (i as f32 / n_line as f32), inset]);
-    }
-    for i in 1..=n_arc {
-        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n_arc as f32);
-        let (s, c) = a.sin_cos();
-        pts.push([w - inset - r + c * r, inset + r + s * r]);
-    }
-    for i in 1..=n_line {
-        pts.push([
-            w - inset - r - straight * (i as f32 / n_line as f32),
-            h - inset,
-        ]);
-    }
-    for i in 1..n_arc {
-        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI * (i as f32 / n_arc as f32);
-        let (s, c) = a.sin_cos();
-        pts.push([inset + r + c * r, inset + r + s * r]);
-    }
+    let n_line = 20;
+    let n_arc = 14;
+    let push_line = |pts: &mut Vec<[f32; 2]>, a: [f32; 2], b: [f32; 2]| {
+        let dx = b[0] - a[0];
+        let dy = b[1] - a[1];
+        if dx * dx + dy * dy < 0.25 {
+            return;
+        }
+        let start = if pts.is_empty() { 0 } else { 1 };
+        for i in start..=n_line {
+            let t = i as f32 / n_line as f32;
+            pts.push([a[0] + dx * t, a[1] + dy * t]);
+        }
+    };
+    let push_arc = |pts: &mut Vec<[f32; 2]>, cx: f32, cy: f32, a0: f32, a1: f32| {
+        let start = if pts.is_empty() { 0 } else { 1 };
+        for i in start..=n_arc {
+            let a = a0 + (a1 - a0) * (i as f32 / n_arc as f32);
+            let (s, c) = a.sin_cos();
+            pts.push([cx + c * r, cy + s * r]);
+        }
+    };
+    push_line(&mut pts, [inset + r, inset], [w - inset - r, inset]);
+    push_arc(
+        &mut pts,
+        w - inset - r,
+        inset + r,
+        -std::f32::consts::FRAC_PI_2,
+        0.0,
+    );
+    push_line(&mut pts, [w - inset, inset + r], [w - inset, h - inset - r]);
+    push_arc(
+        &mut pts,
+        w - inset - r,
+        h - inset - r,
+        0.0,
+        std::f32::consts::FRAC_PI_2,
+    );
+    push_line(&mut pts, [w - inset - r, h - inset], [inset + r, h - inset]);
+    push_arc(
+        &mut pts,
+        inset + r,
+        h - inset - r,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+    );
+    push_line(&mut pts, [inset, h - inset - r], [inset, inset + r]);
+    push_arc(
+        &mut pts,
+        inset + r,
+        inset + r,
+        std::f32::consts::PI,
+        std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
+    );
     Shape::new().stroke_with(pts, true, 1.0, LineCap::Round, Color::WHITE.alpha(0.72))
+}
+
+/// Specular inner highlight + subtle gradient hairline outline shared by the
+/// floating glass search bar and composer card.
+fn glass_chrome_overlays(prefix: &'static str, radius: f32) -> (El, El) {
+    let highlight = el()
+        .key(format!("{prefix}-highlight"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .shape_with(move |[w, h], _| glass_inner_highlight(w, h, radius))
+        .mask_linear(
+            std::f32::consts::PI,
+            [(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)],
+        )
+        .inert();
+    let outline = el()
+        .key(format!("{prefix}-outline"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .radius(radius)
+        .border(1.0, c("#8b9298"))
+        .mask_linear(
+            std::f32::consts::FRAC_PI_2,
+            [
+                (0.0, 0.50),
+                (0.25, 0.32),
+                (0.50, 0.15),
+                (0.75, 0.32),
+                (1.0, 0.50),
+            ],
+        )
+        .inert();
+    (highlight, outline)
 }
 
 /// Titlebar band: 14 pt padding + 30 pt controls.
@@ -3603,6 +3675,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     // Header: one floating glass search bar, then plain window buttons. The
     // row is the titlebar band: `.window_drag()` moves the window (and
     // double-click maximizes) while interactive children keep their presses.
+    let (search_highlight, search_outline) = glass_chrome_overlays("search", GLASS_PILL_RADIUS);
     let mut header = row()
         .key("header")
         .window_drag()
@@ -3619,9 +3692,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .key("search-pill")
                 .grow(1.0)
                 .h(30.0)
-                .radius(15.0)
-                .clip_rounded(15.0)
-                .child(glass_fill(gfx::GLASS_SEARCH, 15.0, 0.02, 0.72))
+                .radius(GLASS_PILL_RADIUS)
+                .clip_rounded(GLASS_PILL_RADIUS)
+                .child(glass_fill(gfx::GLASS_SEARCH, GLASS_PILL_RADIUS, 0.02, 0.72))
                 .child(
                     row()
                         .w_full()
@@ -3644,37 +3717,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .on_press(|s: &mut State| s.open_settings()),
                         ),
                 )
-                .child(
-                    el().key("search-highlight")
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .shape_with(|[w, h], _| search_pill_highlight(w, h))
-                        .mask_linear(
-                            std::f32::consts::PI,
-                            [(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)],
-                        )
-                        .inert(),
-                )
-                .child(
-                    el().key("search-outline")
-                        .absolute(0.0, 0.0)
-                        .w_full()
-                        .h_full()
-                        .radius(15.0)
-                        .border(1.0, c("#8b9298"))
-                        .mask_linear(
-                            std::f32::consts::FRAC_PI_2,
-                            [
-                                (0.0, 0.50),
-                                (0.25, 0.32),
-                                (0.50, 0.15),
-                                (0.75, 0.32),
-                                (1.0, 0.50),
-                            ],
-                        )
-                        .inert(),
-                ),
+                .child(search_highlight)
+                .child(search_outline),
         );
     match &s.update {
         UpdateState::Available { version, .. } => {
@@ -4004,26 +4048,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
     }
     composer_col = composer_col.child(toolbar_wrap);
-    let composer = el().key("composer-wrap").w_full().px(14.0).pb(12.0).child(
-        el().key("composer-card")
-            .w_full()
-            .min_h(60.0)
-            // Uniform radius: the bottom corners sit 12pt inside the
-            // window corners — beyond the 8pt outer arc's sweep — so a
-            // smooth 8 stays concentric-safe (no arc interference).
-            .radius(WINDOW_RADIUS)
-            .clip_rounded(WINDOW_RADIUS)
-            .border(
-                2.0,
-                if s.drop_hover && !s.drawing_open {
-                    c(ACCENT)
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
-            .child(glass_fill(gfx::GLASS_COMPOSER, WINDOW_RADIUS, 0.06, 0.28))
-            .child(el().w_full().px(10.0).py(10.0).child(composer_col)),
-    );
+    let (composer_highlight, composer_outline) =
+        glass_chrome_overlays("composer", GLASS_PILL_RADIUS);
+    let mut composer_card = el()
+        .key("composer-card")
+        .w_full()
+        .min_h(60.0)
+        .radius(GLASS_PILL_RADIUS)
+        .clip_rounded(GLASS_PILL_RADIUS)
+        .child(glass_fill(
+            gfx::GLASS_COMPOSER,
+            GLASS_PILL_RADIUS,
+            0.02,
+            0.72,
+        ))
+        .child(el().w_full().px(12.0).py(10.0).child(composer_col))
+        .child(composer_highlight)
+        .child(composer_outline);
+    if s.drop_hover && !s.drawing_open {
+        composer_card = composer_card.child(
+            el().key("composer-drop-ring")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(GLASS_PILL_RADIUS)
+                .border(2.0, c(ACCENT))
+                .inert(),
+        );
+    }
+    let composer = el()
+        .key("composer-wrap")
+        .w_full()
+        .px(14.0)
+        .pb(12.0)
+        .child(composer_card);
 
     let mut root = col()
         .key("root")

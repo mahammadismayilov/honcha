@@ -11,26 +11,20 @@ use crate::State;
 pub const GLASS_SEARCH: u32 = 1;
 pub const GLASS_COMPOSER: u32 = 4;
 
-fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
-    // Navigation glass stays clearer so notes read through it as they scroll.
-    // The composer is text-heavy, so it uses the more frosted regular variant.
-    let (bevel, depth, shadow, rim, dispersion, tint, tint_amount) = if mark == GLASS_COMPOSER {
-        (14.0, 18.0, 0.22, 1.70, 0.20, rgb(0xf6f7f8), 0.04)
-    } else {
-        // macOS search pills read lighter than the chrome around them.
-        (16.0, 22.0, 0.10, 0.70, 0.26, rgb(0xffffff), 0.35)
-    };
+fn lens_layer(_mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
+    // Search bar and composer share the same bright macOS glass lens optics so
+    // both floating chrome surfaces read as one cohesive material.
     Fx::lens(LensParams {
         frost: data[3],
         veil: data[0],
-        bevel,
-        depth,
-        dispersion,
+        bevel: 16.0,
+        depth: 22.0,
+        dispersion: 0.26,
         magnification: 1.07,
-        shadow,
-        rim,
-        tint,
-        tint_amount,
+        shadow: 0.10,
+        rim: 0.70,
+        tint: rgb(0xffffff),
+        tint_amount: 0.35,
         ..Default::default()
     })
     .on(shape)
