@@ -31,9 +31,9 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, DragItem, Easing, El,
-    FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods,
-    Phase, Pixels, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec,
+    App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, DragItem, DragOutcome,
+    Easing, El, FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog,
+    Mods, Phase, Pixels, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec,
     Shadow, Shape, SharedWindowSpec, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
     WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
@@ -119,6 +119,9 @@ const SECTION_BAND: f32 = 48.0;
 fn chrome_insets(s: &State) -> (f32, f32) {
     let top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
     let mut bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
+    if !s.pending.is_empty() {
+        bottom += 150.0;
+    }
     if !s.status.is_empty() {
         bottom += 44.0;
     }
@@ -267,7 +270,7 @@ impl Sketch {
 
     fn raster(&self) -> image::RgbaImage {
         let mut image = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
-        let font = load_sketch_font();
+        let font = sketch_font();
         for &index in &effective_stroke_indices(&self.strokes) {
             let stroke = &self.strokes[index];
             let color = image::Rgba([
@@ -277,7 +280,7 @@ impl Sketch {
                 255,
             ]);
             if stroke.tool == Tool::Text {
-                if let Some(font) = &font {
+                if let Some(font) = font {
                     draw_text_into(&mut image, stroke, font);
                 }
                 continue;
@@ -409,7 +412,7 @@ fn stroke_segments(s: &Stroke) -> Vec<Vec<(f32, f32)>> {
                 return vec![vec![a, shaft_end]];
             }
             let (ux, uy) = (dx / len, dy / len);
-            let head = 18.0f32;
+            let head = (len * 0.42).clamp(14.0, 28.0);
             let wing = |sign: f32| {
                 let angle = sign * 150f32.to_radians();
                 let (sin, cos) = angle.sin_cos();
@@ -456,10 +459,34 @@ fn point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
     ((p.0 - cx) * (p.0 - cx) + (p.1 - cy) * (p.1 - cy)).sqrt()
 }
 
+/// Sample an eraser stroke densely along each segment in export pixel space
+/// so fast swipes cannot tunnel across thin lines or text labels.
+fn eraser_samples_px(points: &[(f32, f32)], step: f32) -> Vec<(f32, f32)> {
+    let mut out = Vec::new();
+    let scaled: Vec<(f32, f32)> = points
+        .iter()
+        .map(|p| (p.0 * SKETCH_W, p.1 * SKETCH_H))
+        .collect();
+    if let Some(&first) = scaled.first() {
+        out.push(first);
+    }
+    for pair in scaled.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let dist = ((bx - ax).powi(2) + (by - ay).powi(2)).sqrt();
+        let steps = ((dist / step).ceil().max(1.0) as usize).min(2000);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            out.push((ax + (bx - ax) * t, ay + (by - ay) * t));
+        }
+    }
+    out
+}
+
 /// Indices of strokes visible after applying eraser strokes in order. An
 /// eraser removes earlier non-eraser strokes it hits (within about 14 export
-/// pixels of any sample point); strokes drawn after it are unaffected. Undo
-/// pops the last stroke, so popping an eraser restores what it erased.
+/// pixels of its path); strokes drawn after it are unaffected. Undo pops the
+/// last stroke, so popping an eraser restores what it erased.
 fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize> {
     const ERASER_RADIUS: f32 = 14.0;
     let mut visible = Vec::new();
@@ -472,11 +499,7 @@ fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize> {
             .enumerate()
             .filter(|(j, s)| *j > index && s.tool == Tool::Eraser)
             .any(|(_, eraser)| {
-                let samples: Vec<(f32, f32)> = eraser
-                    .points
-                    .iter()
-                    .map(|p| (p.0 * SKETCH_W, p.1 * SKETCH_H))
-                    .collect();
+                let samples = eraser_samples_px(&eraser.points, ERASER_RADIUS * 0.5);
                 if stroke.tool == Tool::Text {
                     let (x0, y0, x1, y1) = text_bounds_px(stroke);
                     return samples.iter().any(|p| {
@@ -508,18 +531,22 @@ fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize> {
     visible
 }
 
-fn load_sketch_font() -> Option<ab_glyph::FontVec> {
-    for path in [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path)
-            && let Ok(font) = ab_glyph::FontVec::try_from_vec(bytes)
-        {
-            return Some(font);
+fn sketch_font() -> Option<&'static ab_glyph::FontVec> {
+    static FONT: std::sync::OnceLock<Option<ab_glyph::FontVec>> = std::sync::OnceLock::new();
+    FONT.get_or_init(|| {
+        for path in [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ] {
+            if let Ok(bytes) = std::fs::read(path)
+                && let Ok(font) = ab_glyph::FontVec::try_from_vec(bytes)
+            {
+                return Some(font);
+            }
         }
-    }
-    None
+        None
+    })
+    .as_ref()
 }
 
 /// Rasterize one text stroke into the export image, alpha-blending glyph
@@ -839,28 +866,54 @@ fn attachment_preview(
     preview
 }
 
+const THUMB_MAX_W: u32 = 360;
+const THUMB_MAX_H: u32 = 240;
+
 fn decode_attachment_preview(
     store: &Store,
     cache: &ImageCache,
     id: &str,
 ) -> Option<AttachmentPreview> {
     let path = store.attachment_path(id).ok()?;
-    let bytes = std::fs::read(path).ok()?;
+    // Guard file size from metadata before reading bytes into RAM.
+    let file_len = std::fs::metadata(&path).ok()?.len();
+    if file_len == 0 || file_len > 50 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&path).ok()?;
     if bytes.is_empty() || bytes.len() as u64 > 50 * 1024 * 1024 {
         return None;
     }
-    let probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+
+    let mut probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
-    let (width, height) = probe.into_dimensions().ok()?;
-    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64_000_000 {
+    probe.limits(limits.clone());
+    let (probed_w, probed_h) = probe.into_dimensions().ok()?;
+    if probed_w == 0 || probed_h == 0 || u64::from(probed_w) * u64::from(probed_h) > 64_000_000 {
         return None;
     }
-    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
         .with_guessed_format()
         .ok()?;
+    reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    let rgba = decoded.to_rgba8();
+    // Downscale to 2x thumbnail size before retaining RGBA pixels in memory,
+    // and pass the decoded buffer's actual dimensions to ImageCache.
+    let thumb = if decoded.width() > THUMB_MAX_W || decoded.height() > THUMB_MAX_H {
+        decoded.thumbnail(THUMB_MAX_W, THUMB_MAX_H)
+    } else {
+        decoded
+    };
+    let rgba = thumb.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    if width == 0 || height == 0 {
+        return None;
+    }
     let pixels = Pixels::new();
     cache.rgba_into(&pixels, width, height, rgba.into_raw());
     Some(AttachmentPreview {
@@ -882,8 +935,19 @@ fn attachment_thumb(preview: &AttachmentPreview) -> El {
         .radius(8.0)
         .clip_rounded(8.0)
         .fill(Color::WHITE)
-        .border(0.5, c(LINE))
-        .pixels_fit(&preview.pixels, SurfaceFit::Fit)
+        .child(
+            el().w_full()
+                .h_full()
+                .pixels_fit(&preview.pixels, SurfaceFit::Fit),
+        )
+        .child(
+            el().absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .radius(8.0)
+                .border(1.0, c(LINE))
+                .inert(),
+        )
 }
 
 impl State {
@@ -1021,10 +1085,27 @@ impl State {
         tx.focus("composer", false);
     }
 
+    fn prune_attachment_previews(&self) {
+        let mut live: HashSet<&str> = self
+            .store
+            .data
+            .notes
+            .iter()
+            .flat_map(|n| n.attachments.iter().map(|a| a.id.as_str()))
+            .collect();
+        for a in &self.pending {
+            live.insert(a.id.as_str());
+        }
+        self.attachment_previews
+            .borrow_mut()
+            .retain(|id, _| live.contains(id.as_str()));
+    }
+
     fn clear_draft(&mut self, tx: &mut Tx) {
         self.editing = None;
         self.composer_open = false;
         self.pending.clear();
+        self.prune_attachment_previews();
         self.composer = TextEdit::default();
         tx.focus("root", false);
     }
@@ -1118,6 +1199,7 @@ impl State {
         });
         if result.is_ok() {
             self.selected.clear();
+            self.prune_attachment_previews();
         }
         self.report(result, "Notes deleted.");
     }
@@ -1203,7 +1285,15 @@ impl State {
 
     /// Commit any in-progress sketch text label as a stroke.
     fn commit_sketch_text(&mut self) {
-        let text = self.sketch.text_edit.text.trim().to_string();
+        let text: String = self
+            .sketch
+            .text_edit
+            .text
+            .trim()
+            .chars()
+            .take(200)
+            .collect();
+        self.sketch.text_edit = TextEdit::default();
         if let Some(anchor) = self.sketch.text_anchor.take()
             && !text.is_empty()
         {
@@ -1214,9 +1304,8 @@ impl State {
                 text,
                 font_size: DEFAULT_TEXT_SIZE,
             });
+            self.persist_sketch();
         }
-        self.sketch.text_edit = TextEdit::default();
-        self.persist_sketch();
     }
 
     fn cancel_sketch_text(&mut self) {
@@ -1526,7 +1615,7 @@ impl State {
 
     /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
     fn escape_ladder(&mut self) -> bool {
-        if self.sketch.text_anchor.is_some() {
+        if self.drawing_open && self.sketch.text_anchor.is_some() {
             self.cancel_sketch_text();
         } else if self.section_switch_open {
             self.section_switch_open = false;
@@ -1693,6 +1782,23 @@ fn settings_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if matches!(ev.key, Key::Escape) {
         tx.close_window();
+        return true;
+    }
+    if ev.is_command('q') {
+        tx.quit();
+        return true;
+    }
+    false
+}
+
+fn sketch_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if matches!(ev.key, Key::Escape) {
+        if s.sketch.text_anchor.is_some() {
+            s.cancel_sketch_text();
+        } else {
+            s.commit_sketch_text();
+            tx.close_window();
+        }
         return true;
     }
     if ev.is_command('q') {
@@ -2119,8 +2225,13 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
                         .filter(|p| p.is_file())
                         .map(|p| DragItem::new().file(&p))
                 })
-                .on_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
-                    s.status = "Attachment drag-out ended.".into();
+                .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
+                    if matches!(
+                        outcome,
+                        DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
+                    ) {
+                        s.status = "Attachment dragged out.".into();
+                    }
                 })
                 .on_press(open)
                 .child(
@@ -2144,8 +2255,13 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
                         .filter(|p| p.is_file())
                         .map(|p| DragItem::new().file(&p))
                 })
-                .on_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
-                    s.status = "Attachment drag-out ended.".into();
+                .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
+                    if matches!(
+                        outcome,
+                        DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
+                    ) {
+                        s.status = "Attachment dragged out.".into();
+                    }
                 })
                 .on_press(open)
                 .child(
@@ -2278,16 +2394,25 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
 
 fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) -> El {
     let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
-        let mut b = text_button(key, label, INK);
-        if s.sketch.tool == tool {
-            b = b.fill(c("#dce1e5"));
-        }
-        b.on_press(move |s: &mut State| {
-            if s.sketch.tool == Tool::Text && tool != Tool::Text {
-                s.commit_sketch_text();
-            }
-            s.sketch.tool = tool;
-        })
+        el().key(key)
+            .role("button")
+            .label(label)
+            .radius(6.0)
+            .px(5.0)
+            .py(4.0)
+            .fill(if s.sketch.tool == tool {
+                c("#dce1e5")
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(c("#dce1e5"))
+            .child(text(label).font(type_::LABEL).color(c(INK)))
+            .on_press(move |s: &mut State| {
+                if s.sketch.tool == Tool::Text && tool != Tool::Text {
+                    s.commit_sketch_text();
+                }
+                s.sketch.tool = tool;
+            })
     };
     let mut colors = row().key("sketch-colors").gap(8.0);
     for (i, color) in [ACCENT, INK, "#64876d", "#557ab1", "#c05555"]
@@ -2428,7 +2553,8 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
             continue;
         };
         let (sx, sy) = to_canvas(anchor);
-        let size_pt = (text_font_px(stroke) * (view_h / SKETCH_H)).clamp(8.0, 80.0);
+        let size_pt =
+            (text_font_px(stroke) * s.sketch.zoom * (view_h / SKETCH_H)).clamp(8.0, 160.0);
         let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
         canvas_wrap = canvas_wrap.child(
             el().key(format!("sketch-text-{index}"))
@@ -2445,16 +2571,19 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
         && let Some(anchor) = s.sketch.text_anchor
     {
         let (sx, sy) = to_canvas(anchor);
+        let input_w = 180.0f32.min((view_w - 8.0).max(60.0));
+        let ix = sx.clamp(4.0, (view_w - input_w - 4.0).max(4.0));
+        let iy = sy.clamp(4.0, (view_h - 32.0).max(4.0));
         let color = rune::color::hex(&format!("#{:06x}", s.sketch.color)).unwrap_or(Color::BLACK);
         canvas_wrap = canvas_wrap.child(
-            el().key("sketch-text-input-wrap").absolute(sx, sy).child(
+            el().key("sketch-text-input-wrap").absolute(ix, iy).child(
                 text_input(&s.sketch.text_edit, type_::BODY)
                     .key("sketch-text-input")
                     .label("Sketch text")
                     .placeholder("Text", c(MUTED))
                     .color(color)
                     .single_line()
-                    .w(180.0)
+                    .w(input_w)
                     .h(28.0)
                     .on_edit(|s: &mut State| &mut s.sketch.text_edit)
                     .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_sketch_text()),
@@ -2505,7 +2634,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
         .child(
             row()
                 .key("sketch-tools")
-                .gap(4.0)
+                .gap(2.0)
                 .child(tool_button("tool-pen", "Pen", Tool::Pen))
                 .child(tool_button("tool-line", "Line", Tool::Line))
                 .child(tool_button("tool-arrow", "Arrow", Tool::Arrow))
@@ -2639,6 +2768,7 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                 )
                 .child(text_button("sketch-dock", "Dock", MUTED).on_press(
                     |s: &mut State, tx: &mut Tx| {
+                        s.commit_sketch_text();
                         s.drawing_open = true;
                         tx.close_window();
                     },
@@ -3080,10 +3210,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                                 "Restore",
                                             ) {
                                                 let r = s.store.import(&path);
-                                                if r.is_ok()
-                                                    && let Some(native) = &s.native
-                                                {
-                                                    native.gestures(&s.store.data.settings);
+                                                if r.is_ok() {
+                                                    s.attachment_previews.borrow_mut().clear();
+                                                    if let Some(native) = &s.native {
+                                                        native.gestures(&s.store.data.settings);
+                                                    }
                                                 }
                                                 s.report(r, "Backup restored.");
                                                 s.settings_notice = s.status.clone();
@@ -3639,6 +3770,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .pb(bottom_inset);
     for section in &s.store.data.sections {
         let section_id = section.id;
+        let drag = s.note_drag.as_ref().filter(|d| d.active);
+        let section_drop_highlight = drag.is_some_and(|d| {
+            d.target.is_some_and(|t| {
+                t.section_id == section.id
+                    && t.before.is_none()
+                    && visible.get(&section.id).is_none_or(|v| {
+                        v.is_empty() || (v.len() == 1 && s.store.data.notes[v[0]].id == d.id)
+                    })
+            })
+        });
         notes = notes.child(
             row()
                 .key(format!("section/{}", section.id))
@@ -3663,24 +3804,31 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(section.name.to_uppercase())
                                 .font(type_::SECTION)
-                                .color(c(MUTED)),
+                                .color(c(if section_drop_highlight {
+                                    ACCENT
+                                } else {
+                                    MUTED
+                                })),
                         ),
                 )
-                .child(el().grow(1.0).h(1.0).fill(c(LINE))),
+                .child(
+                    el().grow(1.0)
+                        .h(if section_drop_highlight { 2.0 } else { 1.0 })
+                        .fill(c(if section_drop_highlight { ACCENT } else { LINE })),
+                ),
         );
         if let Some(indices) = visible.get(&section.id) {
             let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
             for &index in indices {
                 let note = &s.store.data.notes[index];
-                let drag = s.note_drag.as_ref().filter(|d| d.active);
                 let dragging = drag.is_some_and(|d| d.id == note.id);
                 let drop_highlight = drag.is_some_and(|d| match d.target {
                     Some(target) => {
-                        target.before == Some(note.id)
-                            || (target.before.is_none()
-                                && target.section_id == section.id
-                                && last_note_id == Some(note.id)
-                                && note.id != d.id)
+                        note.id != d.id
+                            && (target.before == Some(note.id)
+                                || (target.before.is_none()
+                                    && target.section_id == section.id
+                                    && last_note_id == Some(note.id)))
                     }
                     None => false,
                 });
@@ -3829,7 +3977,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(el().grow(1.0))
                 .child(
                     text_button("sketch", "Sketch", MUTED).on_press(|s: &mut State| {
-                        s.drawing_open = true;
+                        if s.sketch_window_open {
+                            s.open_sketch_window();
+                        } else {
+                            s.drawing_open = true;
+                        }
                     }),
                 )
                 .child(el().w(8.0))
@@ -3882,9 +4034,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(outer)
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
-        // Paste with no field focused: images/files attach to the draft,
-        // text-only pastes keep the existing no-field behavior (ignored).
+        // Paste with no field focused: images/files attach to the draft when
+        // not sketching; text-only pastes keep the existing ignored behavior.
         .on_paste_content(|s: &mut State, content, _tx: &mut Tx| {
+            if s.drawing_open {
+                return;
+            }
             if let Some(image) = content.image() {
                 if let Err(e) = s.attach_image_bytes("Pasted image.png", image.png()) {
                     s.status = e;
@@ -3896,10 +4051,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         })
         .accepts_files(|path| path.is_file())
         .on_drop_files(|s: &mut State, files, _tx: &mut Tx| {
+            if s.drawing_open {
+                s.drop_hover = false;
+                return;
+            }
             s.attach_paths(files);
         })
         .on_drop_hover(|s: &mut State, over: bool, _tx: &mut Tx| {
-            s.drop_hover = over;
+            s.drop_hover = over && !s.drawing_open;
         })
         .child(notes_viewport);
     root = root.child(header.pin(Some(0.0), Some(0.0), Some(0.0), None));
@@ -3986,25 +4145,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .pin(Some(0.0), Some(switch_top), Some(0.0), None),
         );
     }
+    let mut bottom_dock = col().key("bottom-dock").w_full();
     if !s.status.is_empty() {
-        let status_bottom = if s.composer_is_open() { 144.0 } else { 86.0 };
-        root = root.child(
-            el().key("status-wrap")
-                .w_full()
-                .px(12.0)
-                .pb(8.0)
-                .pin(Some(0.0), None, Some(0.0), Some(status_bottom))
-                .child(
-                    el().w_full()
-                        .radius(8.0)
-                        .fill(c("#dce2e6"))
-                        .px(12.0)
-                        .py(8.0)
-                        .child(text(s.status.clone()).font(small()).color(c(INK))),
-                ),
+        bottom_dock = bottom_dock.child(
+            el().key("status-wrap").w_full().px(12.0).pb(8.0).child(
+                el().w_full()
+                    .radius(8.0)
+                    .fill(c("#dce2e6"))
+                    .px(12.0)
+                    .py(8.0)
+                    .child(text(s.status.clone()).font(small()).color(c(INK))),
+            ),
         );
     }
-    root.child(composer.pin(Some(0.0), None, Some(0.0), Some(0.0)))
+    bottom_dock = bottom_dock.child(composer);
+    root.child(bottom_dock.pin(Some(0.0), None, Some(0.0), Some(0.0)))
 }
 
 fn main() {
@@ -4142,7 +4297,7 @@ fn main() {
             .min_size((480.0, 360.0)),
     )
     .keep_running()
-    .on_key_capture(settings_key_capture)
+    .on_key_capture(sketch_key_capture)
     .on_close(sketch_on_close)
     .on_visibility(sketch_on_visibility);
     let mut app = App::new(spec);
@@ -4507,21 +4662,144 @@ mod tests {
     }
 
     #[test]
-    fn attachment_preview_decodes_png_and_memoizes() {
+    fn attachment_preview_decodes_downscales_memoizes_and_guards() {
         let mut s = test_state();
         s.cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+        // Small PNG keeps exact dimensions and memoizes.
         let mut png = Vec::new();
         image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 30, 30, 255]))
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
-        let attachment = s.store.attach_bytes("pixel.png", &png).unwrap();
+        let attachment = s.store.attach_bytes("pixel.PNG", &png).unwrap();
         let preview = preview_for_attachment(&s, &attachment).expect("png preview");
         assert_eq!((preview.width, preview.height), (4, 3));
         let again = preview_for_attachment(&s, &attachment).expect("memoized preview");
         assert_eq!((again.width, again.height), (4, 3));
         assert_eq!(s.attachment_previews.borrow().len(), 1);
+
+        // Large image downscales to fit within THUMB_MAX_W x THUMB_MAX_H.
+        let mut big_jpg = Vec::new();
+        image::RgbImage::from_pixel(800, 600, image::Rgb([30, 120, 220]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut big_jpg),
+                image::ImageFormat::Jpeg,
+            )
+            .unwrap();
+        let jpg_attachment = s.store.attach_bytes("photo.jpg", &big_jpg).unwrap();
+        let jpg_preview = preview_for_attachment(&s, &jpg_attachment).expect("jpeg preview");
+        assert!(jpg_preview.width <= THUMB_MAX_W && jpg_preview.height <= THUMB_MAX_H);
+        assert_eq!((jpg_preview.width, jpg_preview.height), (320, 240));
+
+        // Corrupt bytes fall back cleanly.
         let broken = s.store.attach_bytes("bad.png", b"not a png").unwrap();
         assert!(preview_for_attachment(&s, &broken).is_none());
+
+        // Oversized header (decompression bomb) is rejected before decode.
+        let mut bomb = Vec::new();
+        bomb.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb.extend_from_slice(&13u32.to_be_bytes());
+        bomb.extend_from_slice(b"IHDR");
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&20_000u32.to_be_bytes());
+        bomb.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let bomb_attachment = s.store.attach_bytes("bomb.png", &bomb).unwrap();
+        assert!(preview_for_attachment(&s, &bomb_attachment).is_none());
+
+        // Deleting a note prunes its preview entry.
+        s.pending.push(attachment.clone());
+        let note_id = s
+            .store
+            .add("With img".into(), String::new(), vec![attachment.clone()])
+            .unwrap();
+        s.pending.clear();
+        s.selected.insert(note_id);
+        s.delete_selected(true);
+        assert!(
+            !s.attachment_previews.borrow().contains_key(&attachment.id),
+            "deleted note preview should be pruned"
+        );
+    }
+
+    #[test]
+    fn drop_target_at_handles_sections_midpoints_and_filters() {
+        let mut s = test_state();
+        let sec1 = s.store.data.sections[0].id;
+        s.store.section("Later".into()).unwrap();
+        let sec2 = s.store.data.sections[1].id;
+        let n1 = s.store.data.notes[0].id;
+        let n3 = s
+            .store
+            .add("Gamma note".into(), String::new(), vec![])
+            .unwrap();
+        // Move Gamma back to sec1 so sec2 stays empty.
+        s.store.move_note(n3, sec1, None).unwrap();
+        s.section_rects.insert(sec1, [0.0, 60.0, 360.0, 24.0]);
+        s.section_rects.insert(sec2, [0.0, 240.0, 360.0, 24.0]);
+        s.note_rects.insert(n1, [14.0, 90.0, 332.0, 50.0]); // midpoint 115
+        s.note_rects.insert(n3, [14.0, 150.0, 332.0, 50.0]); // midpoint 175
+
+        // Above first section clamps into sec1 before n1.
+        let top = s.drop_target_at(20.0).unwrap();
+        assert_eq!((top.section_id, top.before), (sec1, Some(n1)));
+        // Between midpoints lands before n3.
+        let mid = s.drop_target_at(140.0).unwrap();
+        assert_eq!((mid.section_id, mid.before), (sec1, Some(n3)));
+        // Below last note in sec1 appends to sec1.
+        let end = s.drop_target_at(210.0).unwrap();
+        assert_eq!((end.section_id, end.before), (sec1, None));
+        // Inside empty sec2 appends to sec2.
+        let empty = s.drop_target_at(270.0).unwrap();
+        assert_eq!((empty.section_id, empty.before), (sec2, None));
+        // With search filter active, hidden notes are skipped.
+        s.search = TextEdit::new("Gamma");
+        let filtered = s.drop_target_at(100.0).unwrap();
+        assert_eq!((filtered.section_id, filtered.before), (sec1, Some(n3)));
+    }
+
+    #[test]
+    fn attach_paths_and_image_bytes_handle_mixed_inputs() {
+        let mut s = test_state();
+        let dir = test_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("note.txt");
+        std::fs::write(&valid, "hello").unwrap();
+        let count = s.attach_paths(&[valid.clone(), dir.clone()]);
+        assert_eq!(count, 1);
+        assert_eq!(s.pending.len(), 1);
+        assert!(s.composer_open);
+        assert!(!s.status.is_empty(), "directory error reported in status");
+
+        let img = s
+            .attach_image_bytes("Pasted image.png", b"\x89PNG\r\n\x1a\n1234")
+            .unwrap();
+        assert_eq!(img.name, "Pasted image.png");
+        assert_eq!(s.pending.len(), 2);
+        assert_eq!(s.status, "Image attached.");
+    }
+
+    #[test]
+    fn sketch_text_commit_caps_length_and_escape_respects_surface() {
+        let mut s = test_state();
+        let draft = sketch_path(&s.store.directory);
+        // No-op commit must not write sketch-draft.json.
+        s.commit_sketch_text();
+        assert!(!draft.exists());
+
+        // Detached text anchor does not hijack main-window Escape ladder.
+        s.drawing_open = false;
+        s.section_switch_open = true;
+        s.sketch.text_anchor = Some((0.2, 0.2));
+        s.sketch.text_edit = TextEdit::new("Detached");
+        assert!(s.escape_ladder());
+        assert!(!s.section_switch_open);
+        assert!(s.sketch.text_anchor.is_some());
+
+        // Committing a >200-char label truncates to match PNG rasterization.
+        s.sketch.text_edit = TextEdit::new("x".repeat(260));
+        s.commit_sketch_text();
+        assert_eq!(s.sketch.strokes.len(), 1);
+        assert_eq!(s.sketch.strokes[0].text.chars().count(), 200);
+        assert!(draft.exists());
     }
 
     #[test]
@@ -4630,6 +4908,11 @@ mod tests {
         let png = sketch.png().unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
         assert_eq!(image.dimensions(), (960, 640));
+        #[cfg(windows)]
+        assert!(
+            font_present,
+            "Windows system font should exist for raster test"
+        );
         if font_present {
             let target: [i32; 3] = [0xad, 0x65, 0x3f];
             let found = (180..420).any(|x| {
@@ -4640,6 +4923,26 @@ mod tests {
             });
             assert!(found, "text pixels in the stroke color inside label bounds");
         }
+    }
+
+    #[test]
+    fn sketch_eraser_fast_swipe_hits_line_between_samples() {
+        let mut sketch = Sketch::default();
+        sketch.strokes.push(Stroke::new(
+            Tool::Line,
+            vec![(0.1, 0.5), (0.9, 0.5)],
+            0x111111,
+        ));
+        // Only two widely separated eraser samples on opposite sides of y=0.5.
+        sketch.strokes.push(Stroke::new(
+            Tool::Eraser,
+            vec![(0.5, 0.1), (0.5, 0.9)],
+            0x30363b,
+        ));
+        assert!(
+            effective_stroke_indices(&sketch.strokes).is_empty(),
+            "fast eraser swipe should subdivide and hit the crossed line"
+        );
     }
 
     #[test]

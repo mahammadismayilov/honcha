@@ -325,26 +325,38 @@ impl Data {
     }
 }
 /// Lowercase-safe file extension for a stored attachment id: the source
-/// extension when it is short ASCII alphanumeric, else "bin".
+/// extension lowercased when it is short ASCII alphanumeric, else "bin".
 fn safe_extension(source: &Path) -> String {
     source
         .extension()
         .and_then(|s| s.to_str())
         .filter(|s| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-        .unwrap_or("bin")
-        .to_string()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "bin".to_string())
 }
-/// Display name for an attachment: file name component only, else "Attachment".
+/// Display name for an attachment: file name component only (capped at 1000
+/// UTF-8 bytes so it always passes `Data::validate`), else "Attachment".
 fn display_name(source: &Path) -> String {
-    let name = source
+    let raw = source
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    if name.trim().is_empty() {
+    if raw.trim().is_empty() {
+        return "Attachment".into();
+    }
+    if raw.len() <= 1000 {
+        return raw;
+    }
+    let mut end = 1000;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    let truncated = &raw[..end];
+    if truncated.trim().is_empty() {
         "Attachment".into()
     } else {
-        name
+        truncated.to_string()
     }
 }
 fn validate_attachment_id(id: &str) -> Result<()> {
@@ -459,26 +471,43 @@ impl Store {
         target_section: Uuid,
         before: Option<Uuid>,
     ) -> Result<()> {
-        self.change(|d| {
+        ensure!(
+            self.data.sections.iter().any(|s| s.id == target_section),
+            "Section not found"
+        );
+        let current_pos = self
+            .data
+            .notes
+            .iter()
+            .position(|n| n.id == note_id)
+            .ok_or_else(|| anyhow::anyhow!("Note not found"))?;
+        if let Some(other) = before {
+            let target = self
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == other)
+                .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
             ensure!(
-                d.sections.iter().any(|s| s.id == target_section),
-                "Section not found"
+                target.section_id == target_section,
+                "Target note is not in that section"
             );
-            ensure!(d.notes.iter().any(|n| n.id == note_id), "Note not found");
-            if before == Some(note_id) {
+            if other == note_id {
                 return Ok(());
             }
-            if let Some(other) = before {
-                let target = d
-                    .notes
-                    .iter()
-                    .find(|n| n.id == other)
-                    .ok_or_else(|| anyhow::anyhow!("Target note is not in that section"))?;
-                ensure!(
-                    target.section_id == target_section,
-                    "Target note is not in that section"
-                );
+        }
+        // Short-circuit semantic no-op moves so we do not rewrite notes.json
+        // or overwrite notes.json.bak with identical contents.
+        if self.data.notes[current_pos].section_id == target_section {
+            let next_in_section = self.data.notes[current_pos + 1..]
+                .iter()
+                .find(|n| n.section_id == target_section)
+                .map(|n| n.id);
+            if next_in_section == before {
+                return Ok(());
             }
+        }
+        self.change(|d| {
             let position = d
                 .notes
                 .iter()
@@ -787,13 +816,19 @@ mod tests {
     #[test]
     fn attach_bytes_strips_display_name_path() {
         let dir = tempfile::tempdir().unwrap();
-        let s = Store::open(dir.path().into()).unwrap();
+        let mut s = Store::open(dir.path().into()).unwrap();
         let a = s.attach_bytes("some/dir/Shot.PNG", b"data").unwrap();
         assert_eq!(a.name, "Shot.PNG");
-        assert!(a.id.ends_with(".PNG") || a.id.ends_with(".png"));
+        assert!(a.id.ends_with(".png"));
         let b = s.attach_bytes("", b"data").unwrap();
         assert_eq!(b.name, "Attachment");
         assert!(b.id.ends_with(".bin"));
+        // Names longer than 1000 bytes truncate cleanly and pass Data::validate.
+        let long_name = format!("{}.png", "a".repeat(1200));
+        let c = s.attach_bytes(&long_name, b"data").unwrap();
+        assert!(c.name.len() <= 1000);
+        assert!(c.id.ends_with(".png"));
+        s.add("Long name note".into(), "".into(), vec![c]).unwrap();
     }
     #[test]
     fn backup_roundtrip_keeps_attach_bytes_attachment() {
@@ -921,7 +956,20 @@ mod tests {
         let first = s.data.sections[0].id;
         let a = s.add("A".into(), "".into(), vec![]).unwrap();
         let b = s.add("B".into(), "".into(), vec![]).unwrap();
+        s.section("Other".into()).unwrap();
+        let other = s.data.sections[1].id;
+        // Self-target in a mismatched section must be rejected.
+        assert_eq!(
+            s.move_note(b, other, Some(b)).unwrap_err().to_string(),
+            "Target note is not in that section"
+        );
+        // No-op moves in the same section must not overwrite notes.json.bak.
+        let bak_path = s.directory.join("notes.json.bak");
+        fs::write(&bak_path, "sentinel-bak").unwrap();
         s.move_note(b, first, Some(b)).unwrap();
+        s.move_note(a, first, Some(b)).unwrap();
+        s.move_note(b, first, None).unwrap();
+        assert_eq!(fs::read_to_string(&bak_path).unwrap(), "sentinel-bak");
         assert_eq!(section_note_texts(&s.data, first), ["A", "B"]);
         s.move_note(b, first, Some(a)).unwrap();
         let backup = dir.path().join("backup.json");
