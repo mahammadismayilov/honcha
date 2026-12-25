@@ -146,27 +146,42 @@ fn glass_inner_highlight(w: f32, h: f32, radius: f32, color: Color) -> Shape {
 /// floating glass search bar, section bar, popovers, and composer card.
 fn glass_chrome_overlays(p: &Palette, prefix: &'static str, radius: f32) -> (El, El) {
     let highlight_color = p.glass_highlight;
+    // Light mode lights the top edge straight down. Dark mode follows the
+    // lens's top-left specular arc (light_angle ~ -2.09 rad) diagonally so the
+    // outline never draws a bright wireframe on the unlit right/bottom edges.
+    let highlight_angle = if p.is_dark {
+        3.0 * std::f32::consts::FRAC_PI_4
+    } else {
+        std::f32::consts::PI
+    };
+    let highlight_stops: &[(f32, f32)] = if p.is_dark {
+        &[(0.0, 0.90), (0.45, 0.38), (1.0, 0.50)]
+    } else {
+        &[(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)]
+    };
     let highlight = el()
         .key(format!("{prefix}-highlight"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .shape_with(move |[w, h], _| glass_inner_highlight(w, h, radius, highlight_color))
-        .mask_linear(
-            std::f32::consts::PI,
-            [(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)],
-        )
+        .mask_linear(highlight_angle, highlight_stops)
         .inert();
-    let outline_stops = if p.is_dark {
-        [
-            (0.0, 0.90),
-            (0.25, 0.65),
-            (0.50, 0.35),
-            (0.75, 0.65),
-            (1.0, 0.90),
+    let outline_angle = if p.is_dark {
+        3.0 * std::f32::consts::FRAC_PI_4
+    } else {
+        std::f32::consts::FRAC_PI_2
+    };
+    let outline_stops: &[(f32, f32)] = if p.is_dark {
+        &[
+            (0.0, 0.86),
+            (0.25, 0.58),
+            (0.50, 0.36),
+            (0.75, 0.28),
+            (1.0, 0.20),
         ]
     } else {
-        [
+        &[
             (0.0, 0.50),
             (0.25, 0.32),
             (0.50, 0.15),
@@ -181,7 +196,7 @@ fn glass_chrome_overlays(p: &Palette, prefix: &'static str, radius: f32) -> (El,
         .h_full()
         .radius(radius)
         .border(1.0, p.glass_outline)
-        .mask_linear(std::f32::consts::FRAC_PI_2, outline_stops)
+        .mask_linear(outline_angle, outline_stops)
         .inert();
     (highlight, outline)
 }
@@ -5452,8 +5467,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             &p,
                             popover_mark,
                             14.0,
-                            p.glass_frost.max(0.08),
-                            0.82,
+                            if p.is_dark {
+                                0.32
+                            } else {
+                                p.glass_frost.max(0.08)
+                            },
+                            if p.is_dark { 0.88 } else { 0.82 },
                         ))
                         .child(el().w_full().px(8.0).py(8.0).child(panel))
                         .child(switch_highlight)
@@ -5474,8 +5493,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         &p,
                         popover_mark,
                         12.0,
-                        p.glass_frost.max(0.06),
-                        0.78,
+                        if p.is_dark {
+                            0.24
+                        } else {
+                            p.glass_frost.max(0.06)
+                        },
+                        if p.is_dark { 0.90 } else { 0.78 },
                     ))
                     .child(
                         el().w_full()
@@ -5595,7 +5618,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .max_w(680.0)
                     .radius(14.0)
                     .clip_rounded(14.0)
-                    .child(glass_fill(&p, popover_mark, 14.0, 0.14, 0.88))
+                    .child(glass_fill(
+                        &p,
+                        popover_mark,
+                        14.0,
+                        if p.is_dark { 0.55 } else { 0.14 },
+                        if p.is_dark { 0.96 } else { 0.88 },
+                    ))
                     .child(modal_body)
                     .child(modal_highlight)
                     .child(modal_outline)

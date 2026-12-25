@@ -22,19 +22,20 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
         GLASS_SEARCH_DARK | GLASS_COMPOSER_DARK | GLASS_POPOVER_DARK
     );
     let params = if is_dark {
-        // Tuned dark liquid-glass optics so dark pills glow softly without
-        // harsh white borders.
+        // Dark Liquid Glass (Apple "Regular" variant): a dark, neutral tint
+        // that multiplies bright backdrops down, a strong veil scrim, real
+        // frost, and tighter refractive geometry for 30-32 pt controls.
         LensParams {
             frost: data[3],
             veil: data[0],
-            bevel: 16.0,
-            depth: 22.0,
-            dispersion: 0.22,
-            magnification: 1.07,
+            bevel: 12.0,
+            depth: 16.0,
+            dispersion: 0.14,
+            magnification: 1.04,
             shadow: 0.34,
             rim: 0.55,
-            tint: rgb(0x242a31),
-            tint_amount: 0.55,
+            tint: rgb(0x181c22),
+            tint_amount: 0.82,
             ..Default::default()
         }
     } else {
