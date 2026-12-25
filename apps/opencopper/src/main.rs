@@ -40,23 +40,15 @@ use rune::{
 use rune_kit::{Markdown, MarkdownStyle};
 
 mod gfx;
+mod theme;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
+use theme::{Palette, ThemeChoice};
 use uuid::Uuid;
 
-const BG: &str = "#e5e8ea";
-const CARD: &str = "#f6f7f8";
-const INK: &str = "#262b2e";
-const MUTED: &str = "#858d93";
-const LINE: &str = "#d4d9dd";
-const WINDOW_BORDER: &str = "#b5bbc1";
 const ACCENT: &str = "#007aff";
-/// Secondary text over the light glass Settings pane; darker than MUTED so
-/// descriptions stay readable on translucent gray.
-const GLASS_MUTED: &str = "#4d555c";
-/// Group headings and key labels on the light glass pane.
-const GLASS_LABEL: &str = "#394148";
 
 fn c(s: &str) -> Color {
     rune::color::hex(s).expect("static hex colour")
@@ -64,12 +56,12 @@ fn c(s: &str) -> Color {
 
 /// Liquid-glass fill for a floating chrome surface. `frost` 0 is clear lensing;
 /// higher values frost the notes behind the glass so labels stay readable.
-fn glass_fill(mark: u32, radius: f32, frost: f32, veil: f32) -> El {
+fn glass_fill(p: &Palette, mark: u32, radius: f32, frost: f32, veil: f32) -> El {
     rune::effect(mark)
         .effect_data([veil, 0.0, 0.0, frost])
         .effect_backdrop(true)
         .effect_bleed(12.0)
-        .effect_fallback(c(CARD))
+        .effect_fallback(p.card)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
@@ -79,10 +71,9 @@ fn glass_fill(mark: u32, radius: f32, frost: f32, veil: f32) -> El {
 /// Shared corner radius for the floating glass search bar and composer card.
 const GLASS_PILL_RADIUS: f32 = 15.0;
 
-/// Inner 1 pt specular white highlight just inside a glass pill/card's dark
-/// hairline outline. Works for both full pills (`h == 2 * radius`) and
-/// variable-height rounded cards.
-fn glass_inner_highlight(w: f32, h: f32, radius: f32) -> Shape {
+/// Inner 1 pt specular highlight just inside a glass pill/card's outline.
+/// Works for both full pills (`h == 2 * radius`) and variable-height rounded cards.
+fn glass_inner_highlight(w: f32, h: f32, radius: f32, color: Color) -> Shape {
     let inset = 1.5;
     if w < 8.0 || h < 8.0 {
         return Shape::new();
@@ -145,40 +136,49 @@ fn glass_inner_highlight(w: f32, h: f32, radius: f32) -> Shape {
         std::f32::consts::PI,
         std::f32::consts::PI + std::f32::consts::FRAC_PI_2,
     );
-    Shape::new().stroke_with(pts, true, 1.0, LineCap::Round, Color::WHITE.alpha(0.72))
+    Shape::new().stroke_with(pts, true, 1.0, LineCap::Round, color)
 }
 
 /// Specular inner highlight + subtle gradient hairline outline shared by the
-/// floating glass search bar and composer card.
-fn glass_chrome_overlays(prefix: &'static str, radius: f32) -> (El, El) {
+/// floating glass search bar, section bar, popovers, and composer card.
+fn glass_chrome_overlays(p: &Palette, prefix: &'static str, radius: f32) -> (El, El) {
+    let highlight_color = p.glass_highlight;
     let highlight = el()
         .key(format!("{prefix}-highlight"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .shape_with(move |[w, h], _| glass_inner_highlight(w, h, radius))
+        .shape_with(move |[w, h], _| glass_inner_highlight(w, h, radius, highlight_color))
         .mask_linear(
             std::f32::consts::PI,
             [(0.0, 0.85), (0.45, 0.40), (1.0, 0.62)],
         )
         .inert();
+    let outline_stops = if p.is_dark {
+        [
+            (0.0, 0.90),
+            (0.25, 0.65),
+            (0.50, 0.35),
+            (0.75, 0.65),
+            (1.0, 0.90),
+        ]
+    } else {
+        [
+            (0.0, 0.50),
+            (0.25, 0.32),
+            (0.50, 0.15),
+            (0.75, 0.32),
+            (1.0, 0.50),
+        ]
+    };
     let outline = el()
         .key(format!("{prefix}-outline"))
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
         .radius(radius)
-        .border(1.0, c("#8b9298"))
-        .mask_linear(
-            std::f32::consts::FRAC_PI_2,
-            [
-                (0.0, 0.50),
-                (0.25, 0.32),
-                (0.50, 0.15),
-                (0.75, 0.32),
-                (1.0, 0.50),
-            ],
-        )
+        .border(1.0, p.glass_outline)
+        .mask_linear(std::f32::consts::FRAC_PI_2, outline_stops)
         .inert();
     (highlight, outline)
 }
@@ -234,6 +234,8 @@ struct Stroke {
     text: String,
     #[serde(default)]
     font_size: f32,
+    #[serde(default)]
+    width: f32,
 }
 
 impl Stroke {
@@ -244,6 +246,26 @@ impl Stroke {
             tool,
             text: String::new(),
             font_size: 0.0,
+            width: 0.0,
+        }
+    }
+
+    fn with_width(tool: Tool, points: Vec<(f32, f32)>, color: u32, width: f32) -> Self {
+        Self {
+            points,
+            color,
+            tool,
+            text: String::new(),
+            font_size: 0.0,
+            width,
+        }
+    }
+
+    fn effective_width(&self) -> f32 {
+        if self.width > 0.0 {
+            self.width
+        } else {
+            DEFAULT_STROKE_WIDTH
         }
     }
 }
@@ -261,8 +283,20 @@ enum Tool {
 
 /// Default normalized text height (fraction of the 640px export height).
 const DEFAULT_TEXT_SIZE: f32 = 0.055;
+const DEFAULT_STROKE_WIDTH: f32 = 7.0;
+const STROKE_WIDTH_S: f32 = 4.0;
+const STROKE_WIDTH_M: f32 = 7.0;
+const STROKE_WIDTH_L: f32 = 11.5;
 const SKETCH_W: f32 = 960.0;
 const SKETCH_H: f32 = 640.0;
+
+fn default_stroke_width() -> f32 {
+    DEFAULT_STROKE_WIDTH
+}
+
+fn default_true() -> bool {
+    true
+}
 
 /// Vector sketch draft. Strokes live in normalized world coordinates
 /// (0..1 = the 960x640 export frame; panning may take them outside);
@@ -273,6 +307,10 @@ struct Sketch {
     strokes: Vec<Stroke>,
     tool: Tool,
     color: u32,
+    #[serde(default = "default_stroke_width")]
+    stroke_width: f32,
+    #[serde(default = "default_true")]
+    show_grid: bool,
     /// View pan in world units (view-only; export ignores it).
     #[serde(default)]
     pan: (f32, f32),
@@ -292,6 +330,18 @@ struct Sketch {
     /// World point where the in-progress text label was placed.
     #[serde(skip)]
     text_anchor: Option<(f32, f32)>,
+    /// Ephemeral background image bytes (never persisted in sketch-draft.json).
+    #[serde(skip)]
+    background_png: Option<Vec<u8>>,
+    /// Pre-letterboxed 960x640 white-backed RGBA image for zero-drift export.
+    #[serde(skip)]
+    background_image: Option<image::RgbaImage>,
+    /// Cached GPU texture for the pre-letterboxed background image.
+    #[serde(skip)]
+    background_pixels: Option<Pixels>,
+    /// Source dimensions of the background image before letterboxing.
+    #[serde(skip)]
+    background_size: Option<(u32, u32)>,
 }
 
 fn default_zoom() -> f32 {
@@ -304,6 +354,8 @@ impl Default for Sketch {
             strokes: vec![],
             tool: Tool::Pen,
             color: 0x30363b,
+            stroke_width: DEFAULT_STROKE_WIDTH,
+            show_grid: true,
             pan: (0.0, 0.0),
             zoom: 1.0,
             pan_start: (0.0, 0.0),
@@ -311,14 +363,22 @@ impl Default for Sketch {
             active: false,
             text_edit: TextEdit::default(),
             text_anchor: None,
+            background_png: None,
+            background_image: None,
+            background_pixels: None,
+            background_size: None,
         }
     }
 }
 
 impl Sketch {
     fn down(&mut self, p: (f32, f32)) {
-        self.strokes
-            .push(Stroke::new(self.tool, vec![p], self.color));
+        self.strokes.push(Stroke::with_width(
+            self.tool,
+            vec![p],
+            self.color,
+            self.stroke_width,
+        ));
         self.active = true;
     }
 
@@ -340,8 +400,14 @@ impl Sketch {
         self.pan = (center.0 - 0.5 / new, center.1 - 0.5 / new);
     }
 
+    fn has_background(&self) -> bool {
+        self.background_image.is_some()
+    }
+
     fn raster(&self) -> image::RgbaImage {
-        let mut image = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
+        let mut image = self.background_image.clone().unwrap_or_else(|| {
+            image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]))
+        });
         let font = sketch_font();
         for &index in &effective_stroke_indices(&self.strokes) {
             let stroke = &self.strokes[index];
@@ -357,6 +423,9 @@ impl Sketch {
                 }
                 continue;
             }
+            let w = stroke.effective_width();
+            let radius = ((w / 7.0) * 2.5).round().clamp(1.0, 6.0) as i32;
+            let r2 = radius * radius;
             for points in stroke_segments(stroke) {
                 for pair in points.windows(2) {
                     let (x0, y0) = (pair[0].0 * 959., pair[0].1 * 639.);
@@ -365,9 +434,9 @@ impl Sketch {
                     for i in 0..=count {
                         let t = i as f32 / count as f32;
                         let (x, y) = ((x0 + (x1 - x0) * t) as i32, (y0 + (y1 - y0) * t) as i32);
-                        for dx in -2..=2 {
-                            for dy in -2..=2 {
-                                if dx * dx + dy * dy <= 4
+                        for dx in -radius..=radius {
+                            for dy in -radius..=radius {
+                                if dx * dx + dy * dy <= r2
                                     && (0..960).contains(&(x + dx))
                                     && (0..640).contains(&(y + dy))
                                 {
@@ -394,11 +463,32 @@ impl Sketch {
         (960, 640, image.into_raw())
     }
 
+    /// Subtle dot grid drawn as a visual aid behind strokes when no background
+    /// image is loaded. Not baked into exported PNGs.
+    fn dot_grid_shape(&self, dot_color: Color) -> Shape {
+        let mut shape = Shape::new();
+        let cols = 24;
+        let rows = 16;
+        for row in 1..rows {
+            for col in 1..cols {
+                let wx = col as f32 / cols as f32;
+                let wy = row as f32 / rows as f32;
+                let x = (wx - self.pan.0) * self.zoom * SKETCH_W;
+                let y = (wy - self.pan.1) * self.zoom * SKETCH_H;
+                if (-4.0..=SKETCH_W + 4.0).contains(&x) && (-4.0..=SKETCH_H + 4.0).contains(&y) {
+                    shape = shape.line([x, y], [x + 0.01, y], 3.0, LineCap::Round, dot_color);
+                }
+            }
+        }
+        shape.view_box(SKETCH_W, SKETCH_H)
+    }
+
     fn shape(&self) -> Shape {
         let mut shape = Shape::new();
         for &index in &effective_stroke_indices(&self.strokes) {
             let stroke = &self.strokes[index];
             let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
+            let width = stroke.effective_width();
             for points in stroke_segments(stroke) {
                 if points.len() < 2 {
                     continue;
@@ -412,12 +502,52 @@ impl Sketch {
                         ]
                     })
                     .collect();
-                // ~2.5pt at canvas size, expressed in 960x640 view_box units.
-                shape = shape.stroke(scaled, 7.0, color);
+                shape = shape.stroke(scaled, width, color);
             }
         }
         shape.view_box(960.0, 640.0)
     }
+}
+
+/// Decode a PNG/image byte slice with limits and letterbox it onto a white
+/// 960x640 RGBA frame so on-screen canvas coordinates and exported PNG align 1:1.
+fn decode_letterboxed_background(png: &[u8]) -> anyhow::Result<((u32, u32), image::RgbaImage)> {
+    anyhow::ensure!(
+        !png.is_empty() && png.len() as u64 <= 50 * 1024 * 1024,
+        "Background image is empty or too large"
+    );
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+
+    let mut dim_reader =
+        image::ImageReader::new(std::io::Cursor::new(png)).with_guessed_format()?;
+    dim_reader.limits(limits.clone());
+    let (src_w, src_h) = dim_reader
+        .into_dimensions()
+        .map_err(|e| anyhow::anyhow!("Invalid image header: {e}"))?;
+    anyhow::ensure!(
+        src_w > 0 && src_h > 0 && u64::from(src_w) * u64::from(src_h) <= 64_000_000,
+        "Background image dimensions are unsupported"
+    );
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(png)).with_guessed_format()?;
+    reader.limits(limits);
+    let decoded = reader.decode()?;
+    let fitted = if decoded.width() > 960 || decoded.height() > 640 {
+        decoded.thumbnail(960, 640)
+    } else {
+        let scale = (960.0 / decoded.width() as f32).min(640.0 / decoded.height() as f32);
+        let nw = (decoded.width() as f32 * scale).round().clamp(1.0, 960.0) as u32;
+        let nh = (decoded.height() as f32 * scale).round().clamp(1.0, 640.0) as u32;
+        decoded.resize_exact(nw, nh, image::imageops::FilterType::Triangle)
+    };
+    let fg = fitted.to_rgba8();
+    let mut frame = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
+    let ox = ((960 - fg.width()) / 2) as i64;
+    let oy = ((640 - fg.height()) / 2) as i64;
+    image::imageops::overlay(&mut frame, &fg, ox, oy);
+    Ok(((src_w, src_h), frame))
 }
 
 fn sketch_path(dir: &std::path::Path) -> PathBuf {
@@ -717,9 +847,12 @@ struct State {
     settings_window: Option<WindowHandle>,
     sketch_window: Option<WindowHandle>,
     sketch_window_open: bool,
+    theme_choice: ThemeChoice,
+    system_dark: bool,
     selected: HashSet<Uuid>,
     collapsed: HashSet<Uuid>,
     status: String,
+    status_expires: Option<Instant>,
     search: TextEdit,
     composer: TextEdit,
     section_name: TextEdit,
@@ -727,6 +860,7 @@ struct State {
     section_open: bool,
     section_switch_open: bool,
     section_switch_query: TextEdit,
+    section_switch_index: usize,
     recording_chord: Option<ChordTarget>,
     drawing_open: bool,
     editing: Option<Uuid>,
@@ -744,6 +878,8 @@ struct State {
     section_rects: HashMap<Uuid, [f32; 4]>,
     note_drag: Option<NoteDrag>,
     drop_hover: bool,
+    lightbox: Option<Attachment>,
+    lightbox_preview: std::cell::RefCell<Option<(String, AttachmentPreview)>>,
     attachment_previews: std::cell::RefCell<HashMap<String, Option<AttachmentPreview>>>,
 }
 
@@ -877,9 +1013,12 @@ fn init() -> State {
         settings_window: None,
         sketch_window: None,
         sketch_window_open: false,
+        theme_choice: ThemeChoice::System,
+        system_dark: false,
         selected: HashSet::new(),
         collapsed: HashSet::new(),
         status,
+        status_expires: None,
         search: TextEdit::default(),
         composer: TextEdit::default(),
         section_name: TextEdit::default(),
@@ -887,6 +1026,7 @@ fn init() -> State {
         section_open: false,
         section_switch_open: false,
         section_switch_query: TextEdit::default(),
+        section_switch_index: 0,
         recording_chord: None,
         drawing_open: false,
         editing: None,
@@ -902,6 +1042,8 @@ fn init() -> State {
         section_rects: HashMap::new(),
         note_drag: None,
         drop_hover: false,
+        lightbox: None,
+        lightbox_preview: std::cell::RefCell::new(None),
         attachment_previews: std::cell::RefCell::new(HashMap::new()),
     }
 }
@@ -944,11 +1086,15 @@ fn attachment_preview(
 
 const THUMB_MAX_W: u32 = 360;
 const THUMB_MAX_H: u32 = 240;
+const LIGHTBOX_MAX_W: u32 = 1200;
+const LIGHTBOX_MAX_H: u32 = 900;
 
-fn decode_attachment_preview(
+fn decode_attachment_preview_sized(
     store: &Store,
     cache: &ImageCache,
     id: &str,
+    max_w: u32,
+    max_h: u32,
 ) -> Option<AttachmentPreview> {
     let path = store.attachment_path(id).ok()?;
     // Guard file size from metadata before reading bytes into RAM.
@@ -978,10 +1124,8 @@ fn decode_attachment_preview(
         .ok()?;
     reader.limits(limits);
     let decoded = reader.decode().ok()?;
-    // Downscale to 2x thumbnail size before retaining RGBA pixels in memory,
-    // and pass the decoded buffer's actual dimensions to ImageCache.
-    let thumb = if decoded.width() > THUMB_MAX_W || decoded.height() > THUMB_MAX_H {
-        decoded.thumbnail(THUMB_MAX_W, THUMB_MAX_H)
+    let thumb = if decoded.width() > max_w || decoded.height() > max_h {
+        decoded.thumbnail(max_w, max_h)
     } else {
         decoded
     };
@@ -999,6 +1143,32 @@ fn decode_attachment_preview(
     })
 }
 
+fn decode_attachment_preview(
+    store: &Store,
+    cache: &ImageCache,
+    id: &str,
+) -> Option<AttachmentPreview> {
+    decode_attachment_preview_sized(store, cache, id, THUMB_MAX_W, THUMB_MAX_H)
+}
+
+fn lightbox_preview_for(s: &State, attachment: &Attachment) -> Option<AttachmentPreview> {
+    if let Some((cached_id, preview)) = s.lightbox_preview.borrow().as_ref()
+        && cached_id == &attachment.id
+    {
+        return Some(preview.clone());
+    }
+    let cache = s.cache.as_ref()?;
+    let preview = decode_attachment_preview_sized(
+        &s.store,
+        cache,
+        &attachment.id,
+        LIGHTBOX_MAX_W,
+        LIGHTBOX_MAX_H,
+    )?;
+    *s.lightbox_preview.borrow_mut() = Some((attachment.id.clone(), preview.clone()));
+    Some(preview)
+}
+
 /// Thumbnail element for a decoded image, sized inside `max_w x max_h` with
 /// the image letterboxed inside (Fit) and a crisp rounded hairline overlay.
 fn attachment_thumb_sized(
@@ -1007,6 +1177,7 @@ fn attachment_thumb_sized(
     max_h: f32,
     min_side: f32,
     radius: f32,
+    border: Color,
 ) -> El {
     let w = preview.width.max(1) as f32;
     let h = preview.height.max(1) as f32;
@@ -1027,13 +1198,13 @@ fn attachment_thumb_sized(
                 .w_full()
                 .h_full()
                 .radius(radius)
-                .border(1.0, c(LINE))
+                .border(1.0, border)
                 .inert(),
         )
 }
 
-fn attachment_thumb(preview: &AttachmentPreview) -> El {
-    attachment_thumb_sized(preview, 180.0, 120.0, 44.0, 8.0)
+fn attachment_thumb(preview: &AttachmentPreview, border: Color) -> El {
+    attachment_thumb_sized(preview, 180.0, 120.0, 44.0, 8.0, border)
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -1105,11 +1276,57 @@ impl State {
         Some(DropTarget { section_id, before })
     }
 
+    fn palette(&self) -> Palette {
+        Palette::for_theme(self.theme_choice, self.system_dark)
+    }
+
+    fn set_status(&mut self, message: impl Into<String>) {
+        let msg = message.into();
+        self.status_expires =
+            (!msg.is_empty()).then(|| Instant::now() + Duration::from_millis(3500));
+        self.status = msg;
+    }
+
+    /// Wave 2 integration hook for reloading store changes written by CLI/MCP.
+    #[allow(dead_code)]
+    fn reload_if_changed(&mut self) {}
+
+    /// Wave 2 integration hook for interactive screen-region snipping.
+    fn trigger_screen_snip(&mut self) {
+        self.set_status("Screen snip ready to wire.");
+    }
+
+    /// Load a PNG image onto the sketch canvas background (letterboxed to 960x640).
+    fn set_sketch_background_png(&mut self, png: Vec<u8>) -> anyhow::Result<()> {
+        let (src_size, frame) = decode_letterboxed_background(&png)?;
+        let pixels = self.cache.as_ref().map(|cache| {
+            let p = Pixels::new();
+            cache.rgba_into(&p, frame.width(), frame.height(), frame.as_raw().clone());
+            p
+        });
+        self.sketch.background_png = Some(png);
+        self.sketch.background_image = Some(frame);
+        self.sketch.background_pixels = pixels;
+        self.sketch.background_size = Some(src_size);
+        self.drawing_open = true;
+        self.set_status("Image loaded onto sketch canvas.");
+        Ok(())
+    }
+
+    fn clear_sketch_background(&mut self) {
+        self.sketch.background_png = None;
+        self.sketch.background_image = None;
+        self.sketch.background_pixels = None;
+        self.sketch.background_size = None;
+        self.set_status("Background image cleared.");
+    }
+
     fn report(&mut self, result: anyhow::Result<()>, success: &str) {
-        self.status = match result {
-            Ok(()) => success.into(),
+        let msg = match result {
+            Ok(()) => success.to_string(),
             Err(e) => e.to_string(),
         };
+        self.set_status(msg);
     }
 
     /// Port of GPUI `save`: new note or edit-in-place, then reset draft.
@@ -1404,6 +1621,7 @@ impl State {
                 tool: Tool::Text,
                 text,
                 font_size: DEFAULT_TEXT_SIZE,
+                width: 0.0,
             });
             self.persist_sketch();
         }
@@ -1672,6 +1890,7 @@ impl State {
     fn open_section_switcher(&mut self) {
         self.section_switch_open = true;
         self.section_switch_query = TextEdit::default();
+        self.section_switch_index = 0;
     }
 
     fn section_switch_matches(&self) -> Vec<Uuid> {
@@ -1683,6 +1902,16 @@ impl State {
             .filter(|section| query.is_empty() || section.name.to_lowercase().contains(&query))
             .map(|section| section.id)
             .collect()
+    }
+
+    fn step_section_switch(&mut self, delta: isize) {
+        let count = self.section_switch_matches().len().min(6);
+        if count == 0 {
+            self.section_switch_index = 0;
+            return;
+        }
+        let cur = self.section_switch_index.min(count - 1) as isize;
+        self.section_switch_index = (cur + delta).rem_euclid(count as isize) as usize;
     }
 
     fn switch_section(&mut self, id: Uuid) {
@@ -1701,26 +1930,125 @@ impl State {
         if result.is_ok() {
             self.section_switch_open = false;
             self.section_switch_query = TextEdit::default();
+            self.section_switch_index = 0;
             self.all = true;
-            self.status = format!("Active section: {name}.");
+            self.set_status(format!("Active section: {name}."));
         } else {
             self.report(result, "");
         }
     }
 
-    fn pick_first_switch_match(&mut self) {
-        if let Some(id) = self.section_switch_matches().first().copied() {
-            self.switch_section(id);
+    fn pick_selected_switch_match(&mut self) {
+        let matches = self.section_switch_matches();
+        if matches.is_empty() {
+            return;
         }
+        let idx = self
+            .section_switch_index
+            .min(matches.len().saturating_sub(1));
+        self.switch_section(matches[idx]);
     }
 
-    /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
+    fn jump_to_section_index(&mut self, one_based: usize) -> bool {
+        let Some(id) = self
+            .store
+            .data
+            .sections
+            .get(one_based.saturating_sub(1))
+            .map(|s| s.id)
+        else {
+            return false;
+        };
+        self.switch_section(id);
+        true
+    }
+
+    fn visible_note_order(&self) -> Vec<Uuid> {
+        let grouped = self.visible();
+        let mut ids = Vec::new();
+        for section in &self.store.data.sections {
+            if let Some(indices) = grouped.get(&section.id) {
+                ids.extend(indices.iter().map(|&i| self.store.data.notes[i].id));
+            }
+        }
+        ids
+    }
+
+    fn step_selection(&mut self, delta: isize) -> bool {
+        let order = self.visible_note_order();
+        if order.is_empty() {
+            return false;
+        }
+        let next_idx = if let Some(current) = order.iter().position(|id| self.selected.contains(id))
+        {
+            if delta >= 0 {
+                (current + delta as usize).min(order.len() - 1)
+            } else {
+                current.saturating_sub(delta.unsigned_abs())
+            }
+        } else if delta >= 0 {
+            0
+        } else {
+            order.len() - 1
+        };
+        self.selected.clear();
+        self.selected.insert(order[next_idx]);
+        true
+    }
+
+    fn toggle_selected_done(&mut self) -> bool {
+        if self.selected.is_empty() {
+            return false;
+        }
+        let any_undone = self
+            .store
+            .data
+            .notes
+            .iter()
+            .any(|n| self.selected.contains(&n.id) && !n.done);
+        self.mark_selected_done(any_undone);
+        true
+    }
+
+    fn selected_attachment_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for note in &self.store.data.notes {
+            if !self.selected.contains(&note.id) {
+                continue;
+            }
+            for a in &note.attachments {
+                if let Ok(path) = self.store.attachment_path(&a.id) {
+                    paths.push(path);
+                }
+            }
+        }
+        paths
+    }
+
+    fn copy_selected_file_paths(&mut self, tx: &mut Tx) {
+        let paths = self.selected_attachment_paths();
+        if paths.is_empty() {
+            return;
+        }
+        let lines: Vec<String> = paths.iter().map(|p| format!("@{}", p.display())).collect();
+        tx.copy(lines.join("\n"));
+        self.set_status(if paths.len() == 1 {
+            "File path copied."
+        } else {
+            "File paths copied."
+        });
+    }
+
+    /// Escape ladder (GPUI `escape`): lightbox first, panels next, then selection, then hide.
     fn escape_ladder(&mut self) -> bool {
-        if self.drawing_open && self.sketch.text_anchor.is_some() {
+        if self.lightbox.is_some() {
+            self.lightbox = None;
+        } else if self.drawing_open && self.sketch.text_anchor.is_some() {
             self.cancel_sketch_text();
         } else if self.section_switch_open {
             self.section_switch_open = false;
             self.section_switch_query = TextEdit::default();
+            self.section_switch_index = 0;
         } else if self.section_open || self.drawing_open {
             self.section_open = false;
             self.drawing_open = false;
@@ -1854,6 +2182,27 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("section-switch", false);
         return true;
     }
+    if s.section_switch_open {
+        if matches!(ev.key, Key::Down) {
+            s.step_section_switch(1);
+            return true;
+        }
+        if matches!(ev.key, Key::Up) {
+            s.step_section_switch(-1);
+            return true;
+        }
+        if matches!(ev.key, Key::Enter) {
+            s.pick_selected_switch_match();
+            return true;
+        }
+    }
+    for n in 1..=9usize {
+        if let Some(ch) = char::from_digit(n as u32, 10)
+            && ev.is_command(ch)
+        {
+            return s.jump_to_section_index(n);
+        }
+    }
     if ev.is_command('f') {
         tx.focus("search", false);
         return true;
@@ -1910,7 +2259,7 @@ fn sketch_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 /// Fallback routing: keys a focused control passed up (or every key with no
-/// focus). Composer Ctrl+Enter never reaches here — the editor submits via
+/// focus). Composer Ctrl+Enter never reaches here - the editor submits via
 /// `on_submit`. A focused editor likewise consumes its own Ctrl+C first.
 fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(ev.key, Key::Enter) && ev.mods.cmd {
@@ -1931,23 +2280,74 @@ fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.merge_notes();
         return true;
     }
+    if !tx.text_focused()
+        && !s.drawing_open
+        && !s.section_switch_open
+        && !s.section_open
+        && s.lightbox.is_none()
+    {
+        if matches!(ev.key, Key::Down) {
+            return s.step_selection(1);
+        }
+        if matches!(ev.key, Key::Up) {
+            return s.step_selection(-1);
+        }
+        if matches!(&ev.key, Key::Text(t) if t == " ") {
+            return s.toggle_selected_done();
+        }
+        if matches!(&ev.key, Key::Text(t) if t.eq_ignore_ascii_case("e")) && s.selected.len() == 1 {
+            let id = *s.selected.iter().next().unwrap();
+            if let Some(text) = s
+                .store
+                .data
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .map(|n| n.text.clone())
+            {
+                s.edit_note(id, text, tx);
+                return true;
+            }
+        }
+        if matches!(ev.key, Key::Delete | Key::Backspace)
+            && !s.selected.is_empty()
+            && confirm_dialog(
+                "Delete selected notes?",
+                "Attached files remain in your data folder. Export a backup if you want to keep these notes.",
+                "Delete",
+            )
+        {
+            s.delete_selected(true);
+            return true;
+        }
+    }
     false
 }
 
-/// Drains the same `NativeEvent` channel the GPUI app polls every 100 ms.
+/// Drains the same `NativeEvent` channel the GPUI app polls every 100 ms and
+/// auto-dismisses expired transient status toasts.
 fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
-    let Some(native) = &s.native else {
-        return false;
-    };
     let mut changed = false;
+    if let Some(expires) = s.status_expires
+        && Instant::now() >= expires
+    {
+        s.status.clear();
+        s.status_expires = None;
+        changed = true;
+    }
+    let Some(native) = &s.native else {
+        return changed;
+    };
+    let mut pending_status: Option<String> = None;
+    let mut pending_error: Option<String> = None;
     while let Ok(event) = native.events.try_recv() {
         match event {
             NativeEvent::Captured(text, source) => match s.store.add(text, source, vec![]) {
                 Ok(id) => {
                     s.selected = HashSet::from([id]);
-                    s.status = "Captured to your active section.".into();
+                    pending_status = Some("Captured to your active section.".into());
                 }
-                Err(e) => s.status = e.to_string(),
+                Err(e) => pending_error = Some(e.to_string()),
             },
             NativeEvent::CaptureRequest(source) => native.capture(source),
             NativeEvent::Show => {
@@ -1966,10 +2366,15 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                 }
             }
             NativeEvent::Status(message) | NativeEvent::Attention(message) => {
-                s.status = message;
+                pending_status = Some(message);
             }
         }
         changed = true;
+    }
+    if let Some(err) = pending_error {
+        s.set_status(err);
+    } else if let Some(msg) = pending_status {
+        s.set_status(msg);
     }
     changed
 }
@@ -1994,6 +2399,7 @@ fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
     let done = note.done;
     let expanded = !s.collapsed.contains(&id);
     let selected_count = s.selected.len();
+    let attachment_count = s.selected_attachment_paths().len();
     let mut move_menu = PopupMenu::new();
     for section in &s.store.data.sections {
         move_menu = move_menu.item(PopupItem::new(
@@ -2001,9 +2407,20 @@ fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
             section.name.clone(),
         ));
     }
-    let menu = PopupMenu::new()
+    let mut menu = PopupMenu::new()
         .item(PopupItem::new("copy", "Copy"))
-        .item(PopupItem::new("copy-list", "Copy as List"))
+        .item(PopupItem::new("copy-list", "Copy as List"));
+    if attachment_count > 0 {
+        menu = menu.item(PopupItem::new(
+            "copy-paths",
+            if attachment_count == 1 {
+                "Copy file path"
+            } else {
+                "Copy file paths"
+            },
+        ));
+    }
+    let menu = menu
         .separator()
         .item(PopupItem::new(
             "toggle-done",
@@ -2027,6 +2444,7 @@ fn open_note_menu(s: &mut State, id: Uuid, press: PointerPress, tx: &mut Tx) {
     tx.popup_menu(menu, press, move |s: &mut State, picked, tx: &mut Tx| match picked {
         Some("copy") => s.copy_notes(tx),
         Some("copy-list") => s.copy_as_list(tx),
+        Some("copy-paths") => s.copy_selected_file_paths(tx),
         Some("toggle-done") => s.mark_selected_done(!done),
         Some("expand") => {
             if !s.collapsed.insert(id) {
@@ -2119,14 +2537,20 @@ enum ChromeIcon {
     Close,
     Search,
     Plus,
+    ToolPen,
+    ToolLine,
+    ToolArrow,
+    ToolBox,
+    ToolCircle,
+    ToolText,
+    ToolEraser,
+    Undo,
+    ResetView,
+    Grid,
 }
 
 /// Vector chrome icons matching the GPUI app's canvas-drawn icons:
-/// 1.2pt strokes in a 14pt box, MUTED.
-fn chrome_icon(icon: ChromeIcon) -> El {
-    chrome_icon_colored(icon, c(MUTED))
-}
-
+/// 1.2pt strokes in a 14pt box.
 fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
     let shape = match icon {
         ChromeIcon::Minimize => {
@@ -2171,24 +2595,138 @@ fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
         ChromeIcon::Plus => Shape::new()
             .line([7.0, 3.0], [7.0, 11.0], 1.3, LineCap::Round, stroke)
             .line([3.0, 7.0], [11.0, 7.0], 1.3, LineCap::Round, stroke),
+        ChromeIcon::ToolPen => Shape::new()
+            .stroke_with(
+                [
+                    [3.0, 11.0],
+                    [3.6, 8.4],
+                    [9.5, 2.5],
+                    [11.5, 4.5],
+                    [5.6, 10.4],
+                    [3.0, 11.0],
+                ],
+                true,
+                1.2,
+                LineCap::Round,
+                stroke,
+            )
+            .line([8.0, 4.0], [10.0, 6.0], 1.1, LineCap::Round, stroke),
+        ChromeIcon::ToolLine => {
+            Shape::new().line([3.0, 11.0], [11.0, 3.0], 1.35, LineCap::Round, stroke)
+        }
+        ChromeIcon::ToolArrow => Shape::new()
+            .line([3.0, 11.0], [11.0, 3.0], 1.25, LineCap::Round, stroke)
+            .stroke_with(
+                [[6.2, 3.0], [11.0, 3.0], [11.0, 7.8]],
+                false,
+                1.25,
+                LineCap::Round,
+                stroke,
+            ),
+        ChromeIcon::ToolBox => Shape::new().stroke_with(
+            [
+                [2.5, 3.0],
+                [11.5, 3.0],
+                [11.5, 11.0],
+                [2.5, 11.0],
+                [2.5, 3.0],
+            ],
+            true,
+            1.2,
+            LineCap::Round,
+            stroke,
+        ),
+        ChromeIcon::ToolCircle => {
+            let circle: Vec<[f32; 2]> = (0..=28)
+                .map(|i| {
+                    let a = i as f32 * std::f32::consts::TAU / 28.0;
+                    [7.0 + 4.5 * a.cos(), 7.0 + 4.5 * a.sin()]
+                })
+                .collect();
+            Shape::new().stroke(circle, 1.2, stroke)
+        }
+        ChromeIcon::ToolText => Shape::new()
+            .line([3.0, 3.5], [11.0, 3.5], 1.3, LineCap::Round, stroke)
+            .line([7.0, 3.5], [7.0, 11.0], 1.3, LineCap::Round, stroke)
+            .line([5.2, 11.0], [8.8, 11.0], 1.2, LineCap::Round, stroke),
+        ChromeIcon::ToolEraser => Shape::new()
+            .stroke_with(
+                [
+                    [2.8, 9.2],
+                    [7.8, 3.0],
+                    [11.8, 6.2],
+                    [8.0, 11.0],
+                    [4.2, 11.0],
+                    [2.8, 9.2],
+                ],
+                true,
+                1.2,
+                LineCap::Round,
+                stroke,
+            )
+            .line([5.4, 6.0], [9.4, 9.2], 1.1, LineCap::Round, stroke),
+        ChromeIcon::Undo => Shape::new()
+            .stroke_with(
+                [[5.5, 4.0], [2.5, 6.5], [5.5, 9.0]],
+                false,
+                1.2,
+                LineCap::Round,
+                stroke,
+            )
+            .stroke_with(
+                [
+                    [2.8, 6.5],
+                    [8.8, 6.5],
+                    [11.0, 8.2],
+                    [11.0, 10.5],
+                    [8.5, 11.2],
+                ],
+                false,
+                1.2,
+                LineCap::Round,
+                stroke,
+            ),
+        ChromeIcon::ResetView => {
+            let arc: Vec<[f32; 2]> = (0..=20)
+                .map(|i| {
+                    let a = -0.3 + i as f32 * (std::f32::consts::PI * 1.55) / 20.0;
+                    [7.0 + 4.3 * a.cos(), 7.0 + 4.3 * a.sin()]
+                })
+                .collect();
+            Shape::new().stroke(arc, 1.2, stroke).stroke_with(
+                [[9.2, 2.2], [11.4, 5.2], [8.0, 5.4]],
+                false,
+                1.2,
+                LineCap::Round,
+                stroke,
+            )
+        }
+        ChromeIcon::Grid => {
+            let mut s = Shape::new();
+            for y in [3.5, 7.0, 10.5] {
+                for x in [3.5, 7.0, 10.5] {
+                    s = s.line([x, y], [x + 0.01, y], 1.8, LineCap::Round, stroke);
+                }
+            }
+            s
+        }
     };
     canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
 }
 
-fn caption_button(icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
+fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
     el().key(label)
         .role("button")
         .label(label)
         .size(30.0, 30.0)
         .center()
-        // Square hover slot; the pill's clip_rounded defines the outer curve,
-        // mirroring the GPUI shared-pill hover.
-        .hover_fill(c("#d5dade"))
+        .hover_fill(p.hover)
         .on_press(move |_s: &mut State| window_action(action))
-        .child(chrome_icon(icon))
+        .child(chrome_icon_colored(icon, p.muted))
 }
 
 fn caption_button_tx(
+    p: &Palette,
     icon: ChromeIcon,
     label: &'static str,
     handler: impl Fn(&mut Tx) + 'static,
@@ -2198,12 +2736,13 @@ fn caption_button_tx(
         .label(label)
         .size(30.0, 30.0)
         .center()
-        .hover_fill(c("#d5dade"))
+        .hover_fill(p.hover)
         .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon(icon))
+        .child(chrome_icon_colored(icon, p.muted))
 }
 
 fn glass_caption_button(
+    p: &Palette,
     icon: ChromeIcon,
     label: &'static str,
     handler: impl Fn(&mut Tx) + 'static,
@@ -2214,25 +2753,32 @@ fn glass_caption_button(
         .size(30.0, 30.0)
         .center()
         .radius(15.0)
-        .hover_fill(c("#ffffff").alpha(0.42))
+        .hover_fill(p.glass_caption_hover)
         .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon_colored(icon, c("#3a4248")))
+        .child(chrome_icon_colored(icon, p.glass_caption_icon))
 }
 
-fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
+fn text_button(p: &Palette, key: &'static str, label: &'static str, fg: Color) -> El {
     el().key(key)
         .role("button")
         .label(label)
         .radius(6.0)
         .px(8.0)
         .py(4.0)
-        .hover_fill(c("#dce1e5"))
-        .child(text(label).font(type_::LABEL).color(c(fg)))
+        .hover_fill(p.button_hover)
+        .child(text(label).font(type_::LABEL).color(fg))
 }
 
 // ---------------------------------------------------------------------------
 // Notes
 // ---------------------------------------------------------------------------
+
+/// Insertion bar edge shown on a note card while another note is dragged over it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DropBar {
+    Top,
+    Bottom,
+}
 
 /// View-side flags for one note card (selection, drag state, thumbnails).
 struct NoteCardView<'a> {
@@ -2241,17 +2787,19 @@ struct NoteCardView<'a> {
     animations: bool,
     entered: bool,
     dragging: bool,
-    drop_highlight: bool,
+    drop_bar: Option<DropBar>,
     previews: &'a [Option<AttachmentPreview>],
+    palette: Palette,
 }
 
 fn note_card(note: &Note, view: &NoteCardView) -> El {
+    let p = view.palette;
     let selected = view.selected;
     let collapsed = view.collapsed;
     let animations = view.animations;
     let entered = view.entered;
     let dragging = view.dragging;
-    let drop_highlight = view.drop_highlight;
+    let drop_bar = view.drop_bar;
     let attachment_previews = view.previews;
     let id = note.id;
     let done = note.done;
@@ -2261,8 +2809,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         .label("Toggle done")
         .size(16.0, 16.0)
         .radius(8.0)
-        .border(1.0, c(if done { ACCENT } else { MUTED }))
-        .fill(if done { c(ACCENT) } else { Color::TRANSPARENT })
+        .border(1.0, if done { p.accent } else { p.muted })
+        .fill(if done { p.accent } else { Color::TRANSPARENT })
         .center()
         .child(
             text(if done { "✓" } else { "" })
@@ -2282,7 +2830,7 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         });
     // Upstream's own tests render via MarkdownStyle (not build(&Kit)) with
     // min_w(0) on the markdown element inside a width-constrained box.
-    let style = MarkdownStyle::neutral(false);
+    let style = MarkdownStyle::neutral(p.is_dark);
     let markdown = Markdown::new(note.text.clone())
         .render(&style)
         .key(format!("md/{id}"))
@@ -2303,78 +2851,106 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         .min_w(0.0)
         .gap(6.0)
         .child(body_text);
+
+    // Split image previews from file chips so multi-image notes render in a
+    // compact 2-column thumbnail grid.
+    let mut images: Vec<(&Attachment, &AttachmentPreview)> = Vec::new();
+    let mut files: Vec<&Attachment> = Vec::new();
     for (attachment, preview) in note.attachments.iter().zip(attachment_previews.iter()) {
+        match preview {
+            Some(prev) => images.push((attachment, prev)),
+            None => files.push(attachment),
+        }
+    }
+    let image_card = |attachment: &Attachment, preview: &AttachmentPreview, compact: bool| {
+        let attachment_clone = attachment.clone();
+        let drag_id = attachment.id.clone();
+        let thumb = if compact {
+            attachment_thumb_sized(preview, 140.0, 96.0, 44.0, 8.0, p.line)
+        } else {
+            attachment_thumb(preview, p.line)
+        };
+        el().key(format!("file/{}", attachment.id))
+            .role("button")
+            .label("Preview image")
+            .radius(8.0)
+            .hover_fill(p.glass_caption_hover)
+            .drag_out(move |s: &State| {
+                s.store
+                    .attachment_path(&drag_id)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .map(|p| DragItem::new().file(&p))
+            })
+            .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
+                if matches!(
+                    outcome,
+                    DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
+                ) {
+                    s.set_status("Attachment dragged out.");
+                }
+            })
+            .on_press(move |s: &mut State, _tx: &mut Tx| {
+                s.lightbox = Some(attachment_clone.clone());
+            })
+            .child(
+                col()
+                    .gap(4.0)
+                    .child(thumb)
+                    .child(text(attachment.name.clone()).font(small()).color(p.muted)),
+            )
+    };
+    if images.len() == 1 {
+        body = body.child(image_card(images[0].0, images[0].1, false));
+    } else if images.len() >= 2 {
+        let mut grid = col().key(format!("img-grid/{id}")).w_full().gap(6.0);
+        for chunk in images.chunks(2) {
+            let mut pair = row().w_full().gap(6.0);
+            for (attachment, preview) in chunk {
+                pair = pair.child(image_card(attachment, preview, true));
+            }
+            grid = grid.child(pair);
+        }
+        body = body.child(grid);
+    }
+    for attachment in files {
         let attachment_id = attachment.id.clone();
-        let open = {
-            let attachment_id = attachment_id.clone();
-            move |s: &mut State, tx: &mut Tx| {
+        let drag_id = attachment_id.clone();
+        let chip = el()
+            .key(format!("file/{}", attachment.id))
+            .role("button")
+            .label("Open attachment")
+            .radius(6.0)
+            .px(8.0)
+            .py(4.0)
+            .hover_fill(p.button_hover)
+            .drag_out(move |s: &State| {
+                s.store
+                    .attachment_path(&drag_id)
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .map(|p| DragItem::new().file(&p))
+            })
+            .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
+                if matches!(
+                    outcome,
+                    DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
+                ) {
+                    s.set_status("Attachment dragged out.");
+                }
+            })
+            .on_press(move |s: &mut State, tx: &mut Tx| {
                 if let Ok(path) = s.store.attachment_path(&attachment_id)
                     && let Err(e) = tx.open_path(path)
                 {
-                    s.status = e.to_string();
+                    s.set_status(e.to_string());
                 }
-            }
-        };
-        let drag_id = attachment_id.clone();
-        let chip = match preview {
-            Some(preview) => el()
-                .key(format!("file/{}", attachment.id))
-                .role("button")
-                .label("Open attachment")
-                .radius(8.0)
-                .hover_fill(c("#ffffff").alpha(0.5))
-                .drag_out(move |s: &State| {
-                    s.store
-                        .attachment_path(&drag_id)
-                        .ok()
-                        .filter(|p| p.is_file())
-                        .map(|p| DragItem::new().file(&p))
-                })
-                .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
-                    if matches!(
-                        outcome,
-                        DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
-                    ) {
-                        s.status = "Attachment dragged out.".into();
-                    }
-                })
-                .on_press(open)
-                .child(
-                    col()
-                        .gap(4.0)
-                        .child(attachment_thumb(preview))
-                        .child(text(attachment.name.clone()).font(small()).color(c(MUTED))),
-                ),
-            None => el()
-                .key(format!("file/{}", attachment.id))
-                .role("button")
-                .label("Open attachment")
-                .radius(6.0)
-                .px(8.0)
-                .py(4.0)
-                .hover_fill(c("#dce1e5"))
-                .drag_out(move |s: &State| {
-                    s.store
-                        .attachment_path(&drag_id)
-                        .ok()
-                        .filter(|p| p.is_file())
-                        .map(|p| DragItem::new().file(&p))
-                })
-                .on_drag_end(|s: &mut State, outcome, _tx: &mut Tx| {
-                    if matches!(
-                        outcome,
-                        DragOutcome::Copied | DragOutcome::Moved | DragOutcome::Linked
-                    ) {
-                        s.status = "Attachment dragged out.".into();
-                    }
-                })
-                .on_press(open)
-                .child(
-                    text(format!("↗ {}", attachment.name))
-                        .font(type_::LABEL)
-                        .color(c(ACCENT)),
-                ),
-        };
+            })
+            .child(
+                text(format!("↗ {}", attachment.name))
+                    .font(type_::LABEL)
+                    .color(p.accent),
+            );
         body = body.child(chip);
     }
     let mut card = el()
@@ -2385,8 +2961,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         .radius(WINDOW_RADIUS)
         .border(
             2.0,
-            if selected || drop_highlight {
-                c(ACCENT)
+            if selected {
+                p.accent
             } else {
                 Color::TRANSPARENT
             },
@@ -2397,7 +2973,7 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         } else {
             Cursor::Grab
         })
-        .fill(c(CARD))
+        .fill(p.card)
         .px(12.0)
         .py(9.0)
         .child(row().w_full().gap(8.0).child(check).child(body))
@@ -2468,13 +3044,26 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
                         && let Some(target) = drag.target
                     {
                         match s.store.move_note(drag.id, target.section_id, target.before) {
-                            Ok(()) => s.status = "Note moved.".into(),
-                            Err(e) => s.status = e.to_string(),
+                            Ok(()) => s.set_status("Note moved."),
+                            Err(e) => s.set_status(e.to_string()),
                         }
                     }
                 }
             }
         });
+    if let Some(edge) = drop_bar {
+        let bar = row()
+            .key(format!("drop-bar/{id}"))
+            .center_y()
+            .h(6.0)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
+            .child(el().grow(1.0).h(2.0).fill(p.accent))
+            .inert();
+        card = card.child(match edge {
+            DropBar::Top => bar.pin(Some(6.0), Some(0.0), Some(6.0), None),
+            DropBar::Bottom => bar.pin(Some(6.0), None, Some(6.0), Some(0.0)),
+        });
+    }
     if animations {
         // Selection border fade + collapse layout springs (GPUI Motion).
         card = card.frame_motion(Curve::tween(0.18, Easing::EASE_OUT));
@@ -2497,21 +3086,29 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
 // Sketch panel
 // ---------------------------------------------------------------------------
 
-fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) -> El {
-    let tool_button = |key: &'static str, label: &'static str, tool: Tool| {
+fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, animations: bool) -> El {
+    let tool_button = |key: &'static str, label: &'static str, icon: ChromeIcon, tool: Tool| {
+        let active = s.sketch.tool == tool;
         el().key(key)
             .role("button")
             .label(label)
-            .radius(6.0)
-            .px(5.0)
-            .py(4.0)
-            .fill(if s.sketch.tool == tool {
-                c("#dce1e5")
+            .size(26.0, 26.0)
+            .center()
+            .radius(7.0)
+            .fill(if active {
+                p.accent.alpha(0.14)
             } else {
                 Color::TRANSPARENT
             })
-            .hover_fill(c("#dce1e5"))
-            .child(text(label).font(type_::LABEL).color(c(INK)))
+            .hover_fill(if active {
+                p.accent.alpha(0.20)
+            } else {
+                p.button_hover
+            })
+            .child(chrome_icon_colored(
+                icon,
+                if active { p.accent } else { p.ink },
+            ))
             .on_press(move |s: &mut State| {
                 if s.sketch.tool == Tool::Text && tool != Tool::Text {
                     s.commit_sketch_text();
@@ -2519,8 +3116,32 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                 s.sketch.tool = tool;
             })
     };
-    let mut colors = row().key("sketch-colors").gap(8.0);
-    for (i, color) in [ACCENT, INK, "#64876d", "#557ab1", "#c05555"]
+    let size_button = |key: &'static str, label: &'static str, width: f32, dot_px: f32| {
+        let active = (s.sketch.stroke_width - width).abs() < 0.25;
+        el().key(key)
+            .role("button")
+            .label(label)
+            .size(22.0, 22.0)
+            .center()
+            .radius(7.0)
+            .fill(if active {
+                p.accent.alpha(0.14)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(p.button_hover)
+            .on_press(move |s: &mut State| {
+                s.sketch.stroke_width = width;
+                s.persist_sketch();
+            })
+            .child(
+                el().size(dot_px, dot_px)
+                    .radius(dot_px * 0.5)
+                    .fill(if active { p.accent } else { p.muted }),
+            )
+    };
+    let mut colors = row().key("sketch-colors").gap(7.0).center_y();
+    for (i, color) in [ACCENT, "#262b2e", "#64876d", "#557ab1", "#c05555"]
         .iter()
         .enumerate()
     {
@@ -2533,23 +3154,15 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                 .size(18.0, 18.0)
                 .radius(9.0)
                 .fill(c(color))
-                .border(
-                    2.0,
-                    if active {
-                        c(ACCENT)
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                )
+                .border(2.0, if active { p.accent } else { Color::TRANSPARENT })
                 .on_press(move |s: &mut State| s.sketch.color = hex),
         );
     }
     let canvas_el = canvas(s.sketch.shape())
         .key("sketch-canvas")
         .w_full()
+        .h_full()
         .radius(WINDOW_RADIUS)
-        .fill(Color::WHITE)
-        .border(1.0, c(LINE))
         .clip_rounded(WINDOW_RADIUS)
         .cursor(Cursor::Crosshair)
         .pointer_buttons([PointerButton::Secondary])
@@ -2604,8 +3217,6 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
             s.sketch.view_size = (r[2], r[3]);
         })
         .on_wheel(|s: &mut State, ev, _tx| {
-            // Two-finger touchpad scroll (and mouse wheel over the canvas):
-            // content follows the fingers, so pan moves against the delta.
             let (w, h) = if s.sketch.view_size.0 > 0.0 {
                 s.sketch.view_size
             } else {
@@ -2619,26 +3230,21 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
             true
         })
         .on_magnify(|s: &mut State, ev, _tx| {
-            // Trackpad pinch (and Ctrl+wheel): zoom about the view center.
             s.sketch.zoom_about_center(1.0 + ev.delta);
             if matches!(ev.phase, GesturePhase::Ended) {
                 s.persist_sketch();
             }
             true
         });
-    let canvas_el = canvas_el.w_full().h_full();
-    // Text labels and the in-progress text field overlay the canvas. World
-    // point (wx, wy) maps to canvas points (wx - pan) * zoom * (view_w,
-    // view_h), matching the stretched Shape view_box and the drag mapping.
     let (view_w, view_h) = if s.sketch.view_size.0 > 0.0 && s.sketch.view_size.1 > 0.0 {
         s.sketch.view_size
     } else {
         (384.0, 300.0)
     };
-    let to_canvas = |p: (f32, f32)| {
+    let to_canvas = |pt: (f32, f32)| {
         (
-            (p.0 - s.sketch.pan.0) * s.sketch.zoom * view_w,
-            (p.1 - s.sketch.pan.1) * s.sketch.zoom * view_h,
+            (pt.0 - s.sketch.pan.0) * s.sketch.zoom * view_w,
+            (pt.1 - s.sketch.pan.1) * s.sketch.zoom * view_h,
         )
     };
     let mut canvas_wrap = el()
@@ -2648,7 +3254,35 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
         .min_h(if in_window { 200.0 } else { 180.0 })
         .radius(WINDOW_RADIUS)
         .clip_rounded(WINDOW_RADIUS)
-        .child(canvas_el);
+        .fill(p.sketch_canvas_bg);
+    if let Some(bg) = &s.sketch.background_pixels {
+        canvas_wrap = canvas_wrap.child(
+            el().key("sketch-bg-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pixels_fit(bg, SurfaceFit::Fill)
+                .inert(),
+        );
+    } else if s.sketch.show_grid {
+        canvas_wrap = canvas_wrap.child(
+            canvas(s.sketch.dot_grid_shape(p.sketch_grid_dot))
+                .key("sketch-grid-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .inert(),
+        );
+    }
+    canvas_wrap = canvas_wrap.child(canvas_el).child(
+        el().key("sketch-canvas-border")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .radius(WINDOW_RADIUS)
+            .border(1.0, p.line)
+            .inert(),
+    );
     for &index in &effective_stroke_indices(&s.sketch.strokes) {
         let stroke = &s.sketch.strokes[index];
         if stroke.tool != Tool::Text {
@@ -2685,7 +3319,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                 text_input(&s.sketch.text_edit, type_::BODY)
                     .key("sketch-text-input")
                     .label("Sketch text")
-                    .placeholder("Text", c(MUTED))
+                    .placeholder("Text", p.muted)
                     .color(color)
                     .single_line()
                     .w(input_w)
@@ -2699,7 +3333,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
     let mut panel = col()
         .key("sketch-panel")
         .w_full()
-        .gap(12.0)
+        .gap(10.0)
         .px(14.0)
         .pb(14.0);
     panel = panel.h_full();
@@ -2709,78 +3343,172 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                 .w_full()
                 .gap(4.0)
                 .center_y()
-                .child(text("A quick sketch").font(type_::BODY).color(c(INK)))
+                .child(text("Sketch").font(type_::BODY).color(p.ink))
                 .child(el().grow(1.0))
                 .child(
-                    text_button("sketch-popout", "Pop out", MUTED)
+                    text_button(p, "sketch-snip", "Snip", p.muted)
+                        .on_press(|s: &mut State| s.trigger_screen_snip()),
+                )
+                .child(
+                    text_button(p, "sketch-popout", "Pop out", p.muted)
                         .on_press(|s: &mut State| s.open_sketch_window()),
                 )
                 .child(
                     text_button(
+                        p,
                         "sketch-fullscreen",
-                        if fullscreen {
-                            "Exit fullscreen"
-                        } else {
-                            "Fullscreen"
-                        },
-                        MUTED,
+                        if fullscreen { "Exit" } else { "Full" },
+                        p.muted,
                     )
                     .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
                 )
                 .child(
-                    text_button("close-sketch", "×", MUTED).on_press(|s: &mut State| {
+                    text_button(p, "close-sketch", "×", p.muted).on_press(|s: &mut State| {
                         s.commit_sketch_text();
                         s.drawing_open = false;
                     }),
                 ),
         );
     }
-    let mut panel = panel
+    let mut tools_row = row()
+        .key("sketch-tools")
+        .w_full()
+        .gap(1.0)
+        .center_y()
+        .child(tool_button(
+            "tool-pen",
+            "Pen",
+            ChromeIcon::ToolPen,
+            Tool::Pen,
+        ))
+        .child(tool_button(
+            "tool-line",
+            "Line",
+            ChromeIcon::ToolLine,
+            Tool::Line,
+        ))
+        .child(tool_button(
+            "tool-arrow",
+            "Arrow",
+            ChromeIcon::ToolArrow,
+            Tool::Arrow,
+        ))
+        .child(tool_button(
+            "tool-box",
+            "Box",
+            ChromeIcon::ToolBox,
+            Tool::Box,
+        ))
+        .child(tool_button(
+            "tool-ellipse",
+            "Circle",
+            ChromeIcon::ToolCircle,
+            Tool::Ellipse,
+        ))
+        .child(tool_button(
+            "tool-text",
+            "Text",
+            ChromeIcon::ToolText,
+            Tool::Text,
+        ))
+        .child(tool_button(
+            "tool-eraser",
+            "Eraser",
+            ChromeIcon::ToolEraser,
+            Tool::Eraser,
+        ))
+        .child(el().grow(1.0))
+        .child(
+            el().key("tool-grid")
+                .role("button")
+                .label("Toggle dot grid")
+                .size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .fill(if s.sketch.show_grid && !s.sketch.has_background() {
+                    p.accent.alpha(0.14)
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.button_hover)
+                .on_press(|s: &mut State| {
+                    s.sketch.show_grid = !s.sketch.show_grid;
+                    s.persist_sketch();
+                })
+                .child(chrome_icon_colored(
+                    ChromeIcon::Grid,
+                    if s.sketch.show_grid && !s.sketch.has_background() {
+                        p.accent
+                    } else {
+                        p.muted
+                    },
+                )),
+        )
+        .child(
+            el().key("tool-undo")
+                .role("button")
+                .label("Undo")
+                .size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .hover_fill(p.button_hover)
+                .on_press(|s: &mut State| {
+                    if s.sketch.text_anchor.is_some() {
+                        s.cancel_sketch_text();
+                    } else {
+                        s.sketch.strokes.pop();
+                        s.persist_sketch();
+                    }
+                })
+                .child(chrome_icon_colored(ChromeIcon::Undo, p.muted)),
+        )
+        .child(
+            el().key("tool-reset-view")
+                .role("button")
+                .label("Reset view")
+                .size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .hover_fill(p.button_hover)
+                .on_press(|s: &mut State| {
+                    s.sketch.pan = (0.0, 0.0);
+                    s.sketch.zoom = 1.0;
+                })
+                .child(chrome_icon_colored(ChromeIcon::ResetView, p.muted)),
+        );
+    let _ = &mut tools_row;
+    let mut actions_row = row()
+        .key("sketch-actions")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(colors)
+        .child(el().grow(1.0))
         .child(
             row()
-                .key("sketch-tools")
+                .key("sketch-weights")
                 .gap(2.0)
-                .child(tool_button("tool-pen", "Pen", Tool::Pen))
-                .child(tool_button("tool-line", "Line", Tool::Line))
-                .child(tool_button("tool-arrow", "Arrow", Tool::Arrow))
-                .child(tool_button("tool-box", "Box", Tool::Box))
-                .child(tool_button("tool-ellipse", "Circle", Tool::Ellipse))
-                .child(tool_button("tool-text", "Text", Tool::Text))
-                .child(tool_button("tool-eraser", "Eraser", Tool::Eraser)),
-        )
-        .child(
-            row()
-                .key("sketch-actions")
-                .gap(4.0)
                 .center_y()
-                .child(colors)
-                .child(el().grow(1.0))
-                .child(
-                    text_button("tool-undo", "Undo", MUTED).on_press(|s: &mut State| {
-                        if s.sketch.text_anchor.is_some() {
-                            s.cancel_sketch_text();
-                        } else {
-                            s.sketch.strokes.pop();
-                            s.persist_sketch();
-                        }
-                    }),
-                )
-                .child(
-                    text_button("tool-reset-view", "Reset view", MUTED).on_press(
-                        |s: &mut State| {
-                            s.sketch.pan = (0.0, 0.0);
-                            s.sketch.zoom = 1.0;
-                        },
-                    ),
-                ),
-        )
+                .child(size_button("size-s", "Small stroke", STROKE_WIDTH_S, 4.0))
+                .child(size_button("size-m", "Medium stroke", STROKE_WIDTH_M, 7.0))
+                .child(size_button("size-l", "Large stroke", STROKE_WIDTH_L, 10.0)),
+        );
+    if s.sketch.has_background() {
+        actions_row = actions_row.child(
+            text_button(p, "sketch-clear-bg", "Clear bg", p.muted)
+                .on_press(|s: &mut State| s.clear_sketch_background()),
+        );
+    }
+    let mut panel = panel
+        .child(tools_row)
+        .child(actions_row)
         .child(canvas_el)
         .child(
             row()
                 .w_full()
                 .center_y()
                 .child(
-                    text_button("copy-sketch", "Copy image", MUTED)
+                    text_button(p, "copy-sketch", "Copy image", p.muted)
                         .on_press(|s: &mut State, tx: &mut Tx| s.copy_sketch_image(tx)),
                 )
                 .child(el().grow(1.0))
@@ -2789,12 +3517,16 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                         .role("button")
                         .label("Attach sketch")
                         .radius(6.0)
-                        .px(8.0)
-                        .py(4.0)
-                        .fill(c(INK))
-                        .hover_fill(c("#3a4147"))
+                        .px(10.0)
+                        .py(5.0)
+                        .fill(p.sketch_attach_bg)
+                        .hover_fill(p.sketch_attach_hover)
                         .on_press(|s: &mut State| s.attach_sketch())
-                        .child(text("Attach sketch").font(type_::LABEL).color(c(CARD))),
+                        .child(
+                            text("Attach sketch")
+                                .font(type_::LABEL)
+                                .color(p.sketch_attach_fg),
+                        ),
                 ),
         );
     if animations {
@@ -2828,6 +3560,7 @@ fn sketch_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
 }
 
 fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = s.palette();
     let maximized = cx.is_maximized();
     let fullscreen = cx.is_full_screen();
     let outer = if fullscreen {
@@ -2846,8 +3579,15 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .radius(outer)
         .clip_rounded(outer)
-        .border(0.5, c(WINDOW_BORDER))
-        .fill(c(BG))
+        .border(0.5, p.window_border)
+        .fill(p.bg)
+        .on_paste_content(|s: &mut State, content, _tx: &mut Tx| {
+            if let Some(image) = content.image()
+                && let Err(e) = s.set_sketch_background_png(image.png().to_vec())
+            {
+                s.set_status(e.to_string());
+            }
+        })
         .child(
             row()
                 .key("sketch-window-header")
@@ -2857,21 +3597,26 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                 .py(14.0)
                 .gap(6.0)
                 .center_y()
-                .child(text("Sketch").font(type_::BODY).color(c(INK)))
+                .child(text("Sketch").font(type_::BODY).color(p.ink))
                 .child(el().grow(1.0))
                 .child(
+                    text_button(&p, "sketch-snip", "Snip", p.muted)
+                        .on_press(|s: &mut State| s.trigger_screen_snip()),
+                )
+                .child(
                     text_button(
+                        &p,
                         "sketch-window-fullscreen",
                         if fullscreen {
                             "Exit fullscreen"
                         } else {
                             "Fullscreen"
                         },
-                        MUTED,
+                        p.muted,
                     )
                     .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
                 )
-                .child(text_button("sketch-dock", "Dock", MUTED).on_press(
+                .child(text_button(&p, "sketch-dock", "Dock", p.muted).on_press(
                     |s: &mut State, tx: &mut Tx| {
                         s.commit_sketch_text();
                         s.drawing_open = true;
@@ -2883,14 +3628,17 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("sketch-caption-pill")
                         .radius(15.0)
                         .clip_rounded(15.0)
-                        .fill(c(CARD))
-                        .child(caption_button_tx(ChromeIcon::Minimize, "Minimize", |tx| {
-                            tx.minimize()
-                        }))
-                        .child(caption_button_tx(maximized_icon, "Maximize", |tx| {
+                        .fill(p.card)
+                        .child(caption_button_tx(
+                            &p,
+                            ChromeIcon::Minimize,
+                            "Minimize",
+                            |tx| tx.minimize(),
+                        ))
+                        .child(caption_button_tx(&p, maximized_icon, "Maximize", |tx| {
                             tx.toggle_maximized()
                         }))
-                        .child(caption_button_tx(ChromeIcon::Close, "Close", |tx| {
+                        .child(caption_button_tx(&p, ChromeIcon::Close, "Close", |tx| {
                             tx.close_window()
                         })),
                 ),
@@ -2900,7 +3648,7 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .w_full()
-                .child(sketch_panel(s, fullscreen, true, s.animations)),
+                .child(sketch_panel(s, &p, fullscreen, true, s.animations)),
         )
 }
 
@@ -2915,48 +3663,48 @@ fn glass_row() -> El {
 }
 
 /// Translucent keycap / button matching the glass group material.
-fn glass_button(key: &'static str, label: &'static str) -> El {
+fn glass_button(p: &Palette, key: &'static str, label: &'static str) -> El {
     el().key(key)
         .role("button")
         .label(label)
         .radius(8.0)
         .px(10.0)
         .py(5.0)
-        .fill(c("#ffffff").alpha(0.34))
-        .border(0.5, c("#ffffff").alpha(0.48))
-        .hover_fill(c("#ffffff").alpha(0.55))
+        .fill(p.settings_btn_fill)
+        .border(0.5, p.settings_btn_border)
+        .hover_fill(p.settings_btn_hover)
         .box_shadow(Shadow {
             y: 0.5,
             blur: 1.5,
-            color: c("#000000").alpha(0.07),
+            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.07 }),
             ..Shadow::default()
         })
-        .child(text(label).font(type_::LABEL).color(c(INK)))
+        .child(text(label).font(type_::LABEL).color(p.ink))
 }
 
 /// A small translucent keycap (shortcut and chord labels).
-fn glass_keycap(label: &str, fg: Color) -> El {
+fn glass_keycap(p: &Palette, label: &str, fg: Color) -> El {
     el().radius(7.0)
         .px(9.0)
         .py(4.0)
-        .fill(c("#ffffff").alpha(0.32))
-        .border(0.5, c("#ffffff").alpha(0.46))
+        .fill(p.settings_btn_fill)
+        .border(0.5, p.settings_btn_border)
         .child(text(label.to_string()).font(small()).color(fg))
 }
 
 /// macOS-style inset group: a soft translucent panel with hairline dividers.
-fn settings_group(title: &str, rows: Vec<El>) -> El {
+fn settings_group(p: &Palette, title: &str, rows: Vec<El>) -> El {
     let mut body = col()
         .w_full()
         .radius(18.0)
         .clip_rounded(18.0)
-        .fill(c("#000000").alpha(0.045))
-        .gradient(c("#ffffff").alpha(0.10), c("#000000").alpha(0.015))
-        .border(0.5, c("#ffffff").alpha(0.42))
+        .fill(p.settings_group_fill)
+        .gradient(p.settings_group_top, p.settings_group_bottom)
+        .border(0.5, p.settings_group_border)
         .box_shadow(Shadow {
             y: 1.0,
             blur: 2.0,
-            color: c("#000000").alpha(0.06),
+            color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.06 }),
             ..Shadow::default()
         });
     for (index, row_el) in rows.into_iter().enumerate() {
@@ -2965,7 +3713,7 @@ fn settings_group(title: &str, rows: Vec<El>) -> El {
                 row()
                     .w_full()
                     .px(16.0)
-                    .child(el().grow(1.0).h(0.5).fill(c("#000000").alpha(0.11))),
+                    .child(el().grow(1.0).h(0.5).fill(p.settings_divider)),
             );
         }
         body = body.child(row_el);
@@ -2977,13 +3725,14 @@ fn settings_group(title: &str, rows: Vec<El>) -> El {
         .child(
             text(title)
                 .font(tok::TextStyle::new(12.0, 600.0))
-                .color(c(GLASS_LABEL))
+                .color(p.glass_label)
                 .px(4.0),
         )
         .child(body)
 }
 
 fn toggle_row(
+    p: &Palette,
     key: &'static str,
     label: &'static str,
     description: &'static str,
@@ -3006,16 +3755,16 @@ fn toggle_row(
         .h(22.0)
         .radius(11.0)
         .fill(if enabled {
-            c(ACCENT)
+            p.accent
         } else {
-            c("#787880").alpha(0.26)
+            p.settings_switch_off
         })
         .border(
             0.5,
             if enabled {
                 c("#ffffff").alpha(0.18)
             } else {
-                c("#ffffff").alpha(0.46)
+                p.settings_switch_border_off
             },
         )
         .box_shadow(Shadow {
@@ -3041,14 +3790,14 @@ fn toggle_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
+                .child(text(label).font(type_::BODY).color(p.ink))
+                .child(text(description).font(small()).wrap().color(p.glass_muted)),
         )
         .child(
             el().key(format!("{key}-switch"))
                 .role("button")
                 .label(label)
-                .hover_fill(c("#ffffff").alpha(0.22))
+                .hover_fill(p.settings_switch_hover)
                 .radius(12.0)
                 .on_press(handler)
                 .child(track),
@@ -3056,6 +3805,7 @@ fn toggle_row(
 }
 
 fn timing_row(
+    p: &Palette,
     key: &'static str,
     label: &'static str,
     description: &'static str,
@@ -3069,17 +3819,17 @@ fn timing_row(
             .size(30.0, 28.0)
             .center()
             .radius(8.0)
-            .fill(c("#ffffff").alpha(0.32))
-            .border(0.5, c("#ffffff").alpha(0.46))
-            .hover_fill(c("#ffffff").alpha(0.55))
+            .fill(p.settings_btn_fill)
+            .border(0.5, p.settings_btn_border)
+            .hover_fill(p.settings_btn_hover)
             .box_shadow(Shadow {
                 y: 0.5,
                 blur: 1.5,
-                color: c("#000000").alpha(0.07),
+                color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.07 }),
                 ..Shadow::default()
             })
             .on_press(move |s: &mut State, _tx: &mut Tx| s.adjust_timing(interval, delta))
-            .child(text(glyph).font(type_::LABEL).color(c(INK)))
+            .child(text(glyph).font(type_::LABEL).color(p.ink))
     };
     glass_row()
         .key(key)
@@ -3090,21 +3840,22 @@ fn timing_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
+                .child(text(label).font(type_::BODY).color(p.ink))
+                .child(text(description).font(small()).wrap().color(p.glass_muted)),
         )
         .child(step_button("minus", "-", -50))
         .child(
             el().key(format!("{key}-value")).min_w(60.0).center().child(
                 text(format!("{value} ms"))
                     .font(small())
-                    .color(c(GLASS_MUTED)),
+                    .color(p.glass_muted),
             ),
         )
         .child(step_button("plus", "+", 50))
 }
 
 fn chord_row(
+    p: &Palette,
     key: &'static str,
     label: &'static str,
     description: &'static str,
@@ -3121,8 +3872,8 @@ fn chord_row(
                 .grow(1.0)
                 .min_w(0.0)
                 .gap(2.0)
-                .child(text(label).font(type_::BODY).color(c(INK)))
-                .child(text(description).font(small()).wrap().color(c(GLASS_MUTED))),
+                .child(text(label).font(type_::BODY).color(p.ink))
+                .child(text(description).font(small()).wrap().color(p.glass_muted)),
         )
         .child(
             el().key(format!("{key}-chord"))
@@ -3130,25 +3881,25 @@ fn chord_row(
                 .label(label)
                 .radius(8.0)
                 .fill(if recording {
-                    c(ACCENT).alpha(0.20)
+                    p.accent.alpha(0.20)
                 } else {
-                    c("#ffffff").alpha(0.34)
+                    p.settings_btn_fill
                 })
                 .border(
                     0.5,
                     if recording {
-                        c(ACCENT).alpha(0.60)
+                        p.accent.alpha(0.60)
                     } else {
-                        c("#ffffff").alpha(0.48)
+                        p.settings_btn_border
                     },
                 )
                 .px(10.0)
                 .py(5.0)
-                .hover_fill(c("#ffffff").alpha(0.55))
+                .hover_fill(p.settings_btn_hover)
                 .box_shadow(Shadow {
                     y: 0.5,
                     blur: 1.5,
-                    color: c("#000000").alpha(0.07),
+                    color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.07 }),
                     ..Shadow::default()
                 })
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
@@ -3160,17 +3911,18 @@ fn chord_row(
                 })
                 .child(
                     text(if recording {
-                        "Press keys… Esc cancels"
+                        "Press keys... Esc cancels"
                     } else {
                         current
                     })
                     .font(small())
-                    .color(c(INK)),
+                    .color(p.ink),
                 ),
         )
 }
 
 fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = s.palette();
     let maximized = cx.is_maximized();
     let outer = window_radius(maximized);
     let maximized_icon = if maximized {
@@ -3179,17 +3931,111 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         ChromeIcon::Maximize
     };
     let settings = &s.store.data.settings;
-    let glass_ink = c(INK);
-    let glass_muted = c(GLASS_MUTED);
+    let theme_seg_button = |key: &'static str, label: &'static str, choice: ThemeChoice| {
+        let active = s.theme_choice == choice;
+        el().key(key)
+            .role("button")
+            .label(label)
+            .radius(7.0)
+            .px(10.0)
+            .py(4.0)
+            .fill(if active {
+                p.settings_seg_active_fill
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                0.5,
+                if active {
+                    p.settings_seg_active_border
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(p.settings_seg_hover)
+            .on_press(move |s: &mut State| {
+                s.theme_choice = choice;
+                s.settings_notice = format!("Appearance: {label}.");
+            })
+            .child(
+                text(label)
+                    .font(type_::LABEL)
+                    .color(if active { p.ink } else { p.glass_muted }),
+            )
+    };
+    let appearance_row = glass_row()
+        .key("appearance-row")
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(text("Appearance").font(type_::BODY).color(p.ink))
+                .child(
+                    text("Match Windows or pick a theme.")
+                        .font(small())
+                        .wrap()
+                        .color(p.glass_muted),
+                ),
+        )
+        .child(
+            row()
+                .key("theme-segments")
+                .radius(9.0)
+                .fill(p.settings_seg_fill)
+                .border(0.5, p.settings_seg_border)
+                .px(2.5)
+                .py(2.5)
+                .gap(2.0)
+                .child(theme_seg_button(
+                    "theme-system",
+                    "System",
+                    ThemeChoice::System,
+                ))
+                .child(theme_seg_button("theme-light", "Light", ThemeChoice::Light))
+                .child(theme_seg_button("theme-dark", "Dark", ThemeChoice::Dark)),
+        );
+
+    let mcp_config = r#"{ "command": "opencopper-cli", "args": ["mcp"] }"#;
+    let mcp_row = glass_row()
+        .key("mcp-row")
+        .gap(12.0)
+        .center_y()
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text("Stdio MCP server").font(type_::BODY).color(p.ink))
+                .child(
+                    text("opencopper-cli mcp")
+                        .font(tok::TextStyle::new(11.0, 400.0))
+                        .color(p.glass_muted),
+                ),
+        )
+        .child(
+            glass_button(&p, "copy-mcp-config", "Copy MCP config").on_press(
+                move |s: &mut State, tx: &mut Tx| {
+                    tx.copy(mcp_config.to_string());
+                    s.set_status("MCP config copied.");
+                    s.settings_notice = "MCP config copied.".into();
+                },
+            ),
+        );
 
     let general = col()
         .key("settings-general")
         .w_full()
         .gap(20.0)
         .child(settings_group(
+            &p,
             "Window",
             vec![
+                appearance_row,
                 toggle_row(
+                    &p,
                     "pin",
                     "Always on top",
                     "Keep your notes above other windows.",
@@ -3197,6 +4043,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     |s: &mut State, _tx| s.toggle_pin(),
                 ),
                 toggle_row(
+                    &p,
                     "autostart",
                     "Start with Windows",
                     "Open OpenCopper when you sign in.",
@@ -3206,9 +4053,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             ],
         ))
         .child(settings_group(
+            &p,
             "Capture shortcuts",
             vec![
                 toggle_row(
+                    &p,
                     "double-shift",
                     "Double-tap Left Shift",
                     "Capture selected text from another app.",
@@ -3216,6 +4065,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     |s: &mut State, _tx| s.toggle_double_shift(),
                 ),
                 toggle_row(
+                    &p,
                     "right-shift",
                     "Double-tap Right Shift",
                     "Show or hide your notes window.",
@@ -3223,6 +4073,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     |s: &mut State, _tx| s.toggle_right_shift(),
                 ),
                 timing_row(
+                    &p,
                     "tap-interval",
                     "Double-tap interval",
                     "How close together the two taps must be.",
@@ -3230,6 +4081,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     true,
                 ),
                 timing_row(
+                    &p,
                     "hold-limit",
                     "Tap hold limit",
                     "A press held longer than this is not a tap.",
@@ -3238,7 +4090,9 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 ),
             ],
         ))
+        .child(settings_group(&p, "Local CLI & MCP", vec![mcp_row]))
         .child(settings_group(
+            &p,
             "Backups",
             vec![
                 el()
@@ -3251,7 +4105,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         text("Notes stay on this device. Backups include attachments.")
                             .font(small())
                             .wrap()
-                            .color(c(GLASS_MUTED)),
+                            .color(p.glass_muted),
                     ),
                 row()
                     .key("backup-actions")
@@ -3267,9 +4121,9 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(9.0)
                             .py(5.0)
-                            .fill(c("#ffffff").alpha(0.32))
-                            .border(0.5, c("#ffffff").alpha(0.46))
-                            .hover_fill(c("#ffffff").alpha(0.55))
+                            .fill(p.settings_btn_fill)
+                            .border(0.5, p.settings_btn_border)
+                            .hover_fill(p.settings_btn_hover)
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
                                     title: "Export OpenCopper backup".into(),
@@ -3286,7 +4140,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                     s.settings_notice = s.status.clone();
                                 });
                             })
-                            .child(text("Export backup").font(type_::LABEL).color(c(INK))),
+                            .child(text("Export backup").font(type_::LABEL).color(p.ink)),
                     )
                     .child(
                         el()
@@ -3296,9 +4150,9 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(9.0)
                             .py(5.0)
-                            .fill(c("#ffffff").alpha(0.32))
-                            .border(0.5, c("#ffffff").alpha(0.46))
-                            .hover_fill(c("#ffffff").alpha(0.55))
+                            .fill(p.settings_btn_fill)
+                            .border(0.5, p.settings_btn_border)
+                            .hover_fill(p.settings_btn_hover)
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
                                     title: "Restore OpenCopper backup".into(),
@@ -3328,12 +4182,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                     }
                                     Ok(None) => {}
                                     Err(e) => {
-                                        s.status = format!("File dialog unavailable: {e}");
+                                        s.set_status(format!("File dialog unavailable: {e}"));
                                         s.settings_notice = s.status.clone();
                                     }
                                 });
                             })
-                            .child(text("Restore backup").font(type_::LABEL).color(c(INK))),
+                            .child(text("Restore backup").font(type_::LABEL).color(p.ink)),
                     )
                     .child(
                         el()
@@ -3343,21 +4197,22 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(9.0)
                             .py(5.0)
-                            .fill(c("#ffffff").alpha(0.32))
-                            .border(0.5, c("#ffffff").alpha(0.46))
-                            .hover_fill(c("#ffffff").alpha(0.55))
+                            .fill(p.settings_btn_fill)
+                            .border(0.5, p.settings_btn_border)
+                            .hover_fill(p.settings_btn_hover)
                             .on_press(|s: &mut State, tx: &mut Tx| {
                                 let dir = s.store.directory.clone();
                                 if let Err(e) = tx.open_path(dir) {
-                                    s.status = e.to_string();
+                                    s.set_status(e.to_string());
                                     s.settings_notice = s.status.clone();
                                 }
                             })
-                            .child(text("Open data folder").font(type_::LABEL).color(c(INK))),
+                            .child(text("Open data folder").font(type_::LABEL).color(p.ink)),
                     ),
             ],
         ))
         .child(settings_group(
+            &p,
             "Updates",
             vec![{
                 let (desc, button) = match &s.update {
@@ -3370,8 +4225,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(10.0)
                             .py(5.0)
-                            .fill(c(ACCENT))
-                            .hover_fill(c("#0066d6"))
+                            .fill(p.accent)
+                            .hover_fill(p.accent_hover)
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_download())
                             .child(
                                 text("Download and install")
@@ -3380,20 +4235,20 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             ),
                     ),
                     UpdateState::Downloading => (
-                        "Downloading the latest release…".to_string(),
+                        "Downloading the latest release...".to_string(),
                         el()
                             .key("settings-update-busy")
                             .px(10.0)
                             .py(5.0)
-                            .child(text("Updating…").font(type_::LABEL).color(c(GLASS_MUTED))),
+                            .child(text("Updating...").font(type_::LABEL).color(p.glass_muted)),
                     ),
                     UpdateState::Checking => (
-                        "Checking GitHub…".to_string(),
+                        "Checking GitHub...".to_string(),
                         el()
                             .key("settings-update-busy")
                             .px(10.0)
                             .py(5.0)
-                            .child(text("Checking…").font(type_::LABEL).color(c(GLASS_MUTED))),
+                            .child(text("Checking...").font(type_::LABEL).color(p.glass_muted)),
                     ),
                     UpdateState::Failed(e) => (
                         e.clone(),
@@ -3404,11 +4259,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(10.0)
                             .py(5.0)
-                            .fill(c("#ffffff").alpha(0.32))
-                            .border(0.5, c("#ffffff").alpha(0.46))
-                            .hover_fill(c("#ffffff").alpha(0.55))
+                            .fill(p.settings_btn_fill)
+                            .border(0.5, p.settings_btn_border)
+                            .hover_fill(p.settings_btn_hover)
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
-                            .child(text("Try again").font(type_::LABEL).color(c(INK))),
+                            .child(text("Try again").font(type_::LABEL).color(p.ink)),
                     ),
                     UpdateState::Idle => (
                         format!("Current version {}", env!("CARGO_PKG_VERSION")),
@@ -3419,14 +4274,14 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .radius(8.0)
                             .px(10.0)
                             .py(5.0)
-                            .fill(c("#ffffff").alpha(0.32))
-                            .border(0.5, c("#ffffff").alpha(0.46))
-                            .hover_fill(c("#ffffff").alpha(0.55))
+                            .fill(p.settings_btn_fill)
+                            .border(0.5, p.settings_btn_border)
+                            .hover_fill(p.settings_btn_hover)
                             .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_check())
                             .child(
                                 text("Check for updates")
                                     .font(type_::LABEL)
-                                    .color(c(INK)),
+                                    .color(p.ink),
                             ),
                     ),
                 };
@@ -3442,8 +4297,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .grow(1.0)
                             .min_w(0.0)
                             .gap(2.0)
-                            .child(text("Software updates").font(type_::BODY).color(c(INK)))
-                            .child(text(desc).font(small()).wrap().color(c(GLASS_MUTED))),
+                            .child(text("Software updates").font(type_::BODY).color(p.ink))
+                            .child(text(desc).font(small()).wrap().color(p.glass_muted)),
                     )
                     .child(button)
             }],
@@ -3452,13 +4307,14 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             text("Changes are saved automatically. No account or telemetry.")
                 .font(small())
                 .wrap()
-                .color(glass_muted)
+                .color(p.glass_muted)
                 .px(4.0),
         );
 
     let spaced = |label: &str| label.replace('+', " + ");
     let mut shortcut_rows: Vec<El> = vec![
         chord_row(
+            &p,
             "capture-chord-row",
             "Capture selected text",
             "Global shortcut, from any app. Click, then press the new keys.",
@@ -3467,6 +4323,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             ChordTarget::Capture,
         ),
         chord_row(
+            &p,
             "summon-chord-row",
             "Show notes",
             "Global shortcut, from any app. Click, then press the new keys.",
@@ -3481,7 +4338,10 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         ("Merge selected notes", "Ctrl + M"),
         ("Search notes", "Ctrl + F"),
         ("Switch section", "Ctrl + K"),
+        ("Jump to section 1-9", "Ctrl + 1-9"),
         ("New note", "Ctrl + N"),
+        ("Move selection / toggle done", "Up / Down / Space"),
+        ("Edit selected note", "E"),
         ("Dismiss / hide notes", "Esc"),
     ] {
         shortcut_rows.push(
@@ -3492,9 +4352,9 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     el().grow(1.0)
                         .min_w(0.0)
-                        .child(text(label).font(type_::BODY).color(c(INK))),
+                        .child(text(label).font(type_::BODY).color(p.ink)),
                 )
-                .child(glass_keycap(keys, c(GLASS_MUTED))),
+                .child(glass_keycap(&p, keys, p.glass_muted)),
         );
     }
     shortcut_rows.push(
@@ -3506,11 +4366,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 el().grow(1.0).min_w(0.0).child(
                     text("Reset global shortcuts")
                         .font(type_::BODY)
-                        .color(c(INK)),
+                        .color(p.ink),
                 ),
             )
             .child(
-                glass_button("reset-shortcuts", "Reset")
+                glass_button(&p, "reset-shortcuts", "Reset")
                     .on_press(|s: &mut State, _tx: &mut Tx| s.reset_chords()),
             ),
     );
@@ -3518,12 +4378,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .key("settings-shortcuts")
         .w_full()
         .gap(20.0)
-        .child(settings_group("Keyboard shortcuts", shortcut_rows))
+        .child(settings_group(&p, "Keyboard shortcuts", shortcut_rows))
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
                 .font(small())
                 .wrap()
-                .color(c(GLASS_MUTED))
+                .color(p.glass_muted)
                 .px(4.0),
         );
 
@@ -3536,30 +4396,30 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             .px(14.0)
             .py(6.0)
             .fill(if active {
-                c("#ffffff").alpha(0.58)
+                p.settings_seg_active_fill
             } else {
                 Color::TRANSPARENT
             })
             .border(
                 0.5,
                 if active {
-                    c("#ffffff").alpha(0.66)
+                    p.settings_seg_active_border
                 } else {
                     Color::TRANSPARENT
                 },
             )
-            .hover_fill(c("#ffffff").alpha(0.20))
+            .hover_fill(p.settings_seg_hover)
             .box_shadow(Shadow {
                 y: 0.5,
                 blur: 1.5,
-                color: c("#000000").alpha(if active { 0.10 } else { 0.0 }),
+                color: c("#000000").alpha(if active { 0.14 } else { 0.0 }),
                 ..Shadow::default()
             })
             .on_press(move |s: &mut State| s.settings_tab = tab)
             .child(
                 text(label)
                     .font(type_::LABEL)
-                    .color(if active { c(INK) } else { glass_muted }),
+                    .color(if active { p.ink } else { p.glass_muted }),
             )
     };
 
@@ -3568,18 +4428,14 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         SettingsTab::Shortcuts => shortcuts,
     };
 
-    // Self-contained light-glass sheet: Rune's lens only bends pixels drawn
-    // inside the frame, and DWM Acrylic depends on Windows Transparency
-    // effects while reading muddy over dark windows. A warm-to-cool gradient
-    // with a white rim keeps the same clean light glass on every desktop.
     let mut root = col()
         .key("settings-root")
         .w_full()
         .h_full()
         .radius(outer)
         .clip_rounded(outer)
-        .gradient(c("#f7f6f5"), c("#e8ecef"))
-        .border(0.55, c("#b5bbc1").alpha(0.85))
+        .gradient(p.settings_bg_top, p.settings_bg_bottom)
+        .border(0.55, p.settings_border)
         .child(
             row()
                 .key("settings-header")
@@ -3593,12 +4449,12 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text("⚙")
                         .font(tok::TextStyle::new(21.0, 400.0))
-                        .color(c(GLASS_LABEL)),
+                        .color(p.glass_label),
                 )
                 .child(
                     text("Settings")
                         .font(tok::TextStyle::new(21.0, 600.0))
-                        .color(glass_ink),
+                        .color(p.ink),
                 )
                 .child(el().grow(1.0))
                 .child(
@@ -3606,23 +4462,24 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .key("settings-caption-pill")
                         .radius(15.0)
                         .clip_rounded(15.0)
-                        .fill(c("#ffffff").alpha(0.28))
-                        .border(0.5, c("#ffffff").alpha(0.50))
+                        .fill(p.settings_caption_fill)
+                        .border(0.5, p.settings_caption_border)
                         .box_shadow(Shadow {
                             y: 1.0,
                             blur: 2.0,
-                            color: c("#000000").alpha(0.08),
+                            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.08 }),
                             ..Shadow::default()
                         })
                         .child(glass_caption_button(
+                            &p,
                             ChromeIcon::Minimize,
                             "Minimize",
                             |tx| tx.minimize(),
                         ))
-                        .child(glass_caption_button(maximized_icon, "Maximize", |tx| {
+                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
                             tx.toggle_maximized()
                         }))
-                        .child(glass_caption_button(ChromeIcon::Close, "Close", |tx| {
+                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
                             tx.close_window()
                         })),
                 ),
@@ -3632,8 +4489,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 row()
                     .key("settings-tab-segments")
                     .radius(10.0)
-                    .fill(c("#000000").alpha(0.05))
-                    .border(0.5, c("#ffffff").alpha(0.36))
+                    .fill(p.settings_seg_fill)
+                    .border(0.5, p.settings_seg_border)
                     .px(3.0)
                     .py(3.0)
                     .gap(2.0)
@@ -3672,7 +4529,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     text(s.settings_notice.clone())
                         .font(small())
                         .wrap()
-                        .color(glass_muted),
+                        .color(p.glass_muted),
                 ),
         );
     }
@@ -3684,6 +4541,22 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
 // ---------------------------------------------------------------------------
 
 fn view(s: &State, cx: &mut Cx<State>) -> El {
+    let p = s.palette();
+    let search_mark = if p.is_dark {
+        gfx::GLASS_SEARCH_DARK
+    } else {
+        gfx::GLASS_SEARCH
+    };
+    let composer_mark = if p.is_dark {
+        gfx::GLASS_COMPOSER_DARK
+    } else {
+        gfx::GLASS_COMPOSER
+    };
+    let popover_mark = if p.is_dark {
+        gfx::GLASS_POPOVER_DARK
+    } else {
+        gfx::GLASS_POPOVER_LIGHT
+    };
     let maximized = cx.is_maximized();
     let outer = window_radius(maximized);
     let maximized_icon = if maximized {
@@ -3695,8 +4568,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     let search_field = text_input(&s.search, type_::BODY)
         .key("search")
         .label("Search notes")
-        .placeholder("Search", c(MUTED))
-        .color(c(INK))
+        .placeholder("Search", p.muted)
+        .color(p.ink)
         .single_line()
         .grow(1.0)
         .min_w(0.0)
@@ -3705,10 +4578,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             s.selected.clear();
         });
 
-    // Header: one floating glass search bar, then plain window buttons. The
-    // row is the titlebar band: `.window_drag()` moves the window (and
-    // double-click maximizes) while interactive children keep their presses.
-    let (search_highlight, search_outline) = glass_chrome_overlays("search", GLASS_PILL_RADIUS);
+    let (search_highlight, search_outline) = glass_chrome_overlays(&p, "search", GLASS_PILL_RADIUS);
     let mut header = row()
         .key("header")
         .window_drag()
@@ -3727,7 +4597,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h(30.0)
                 .radius(GLASS_PILL_RADIUS)
                 .clip_rounded(GLASS_PILL_RADIUS)
-                .child(glass_fill(gfx::GLASS_SEARCH, GLASS_PILL_RADIUS, 0.02, 0.72))
+                .child(glass_fill(
+                    &p,
+                    search_mark,
+                    GLASS_PILL_RADIUS,
+                    p.glass_frost,
+                    p.glass_veil,
+                ))
                 .child(
                     row()
                         .w_full()
@@ -3736,7 +4612,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .pr(3.0)
                         .gap(7.0)
                         .center_y()
-                        .child(chrome_icon(ChromeIcon::Search))
+                        .child(chrome_icon_colored(ChromeIcon::Search, p.muted))
                         .child(search_field)
                         .child(
                             el().key("settings-button")
@@ -3745,8 +4621,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                                 .size(24.0, 24.0)
                                 .radius(12.0)
                                 .center()
-                                .hover_fill(c("#d5dade"))
-                                .child(text("⚙").font(type_::BODY).color(c(MUTED)))
+                                .hover_fill(p.hover)
+                                .child(text("⚙").font(type_::BODY).color(p.muted))
                                 .on_press(|s: &mut State| s.open_settings()),
                         ),
                 )
@@ -3762,8 +4638,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .label("Install update")
                     .h(30.0)
                     .radius(15.0)
-                    .fill(c(ACCENT))
-                    .hover_fill(c("#0066d6"))
+                    .fill(p.accent)
+                    .hover_fill(p.accent_hover)
                     .px(10.0)
                     .center()
                     .on_press(|s: &mut State, _tx: &mut Tx| s.begin_update_download())
@@ -3779,10 +4655,10 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 el().key("update-downloading")
                     .h(30.0)
                     .radius(15.0)
-                    .fill(c(CARD))
+                    .fill(p.card)
                     .px(10.0)
                     .center()
-                    .child(text("Updating…").font(type_::LABEL).color(c(MUTED))),
+                    .child(text("Updating...").font(type_::LABEL).color(p.muted)),
             );
         }
         _ => {}
@@ -3791,49 +4667,73 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         row()
             .key("caption-pill")
             .child(caption_button(
+                &p,
                 ChromeIcon::Minimize,
                 "Minimize",
                 WindowAction::Minimize,
             ))
             .child(caption_button(
+                &p,
                 maximized_icon,
                 "Maximize",
                 WindowAction::ToggleMaximize,
             ))
             .child(caption_button(
+                &p,
                 ChromeIcon::Close,
                 "Close",
                 WindowAction::Close,
             )),
     );
 
+    let (section_highlight, section_outline) =
+        glass_chrome_overlays(&p, "section-bar", GLASS_PILL_RADIUS);
     let section_row = el()
         .key("section-row-wrap")
         .w_full()
-        .px(12.0)
-        .pb(12.0)
+        .px(14.0)
+        .pb(10.0)
         .child(
             row()
                 .key("section-row")
                 .w_full()
-                .gap(8.0)
-                .center_y()
+                .h(32.0)
+                .radius(GLASS_PILL_RADIUS)
+                .clip_rounded(GLASS_PILL_RADIUS)
+                .child(glass_fill(
+                    &p,
+                    popover_mark,
+                    GLASS_PILL_RADIUS,
+                    p.glass_frost,
+                    p.glass_veil,
+                ))
                 .child(
-                    text_input(&s.section_name, type_::BODY)
-                        .key("section-name")
-                        .label("Section name")
-                        .placeholder("Section name", c(MUTED))
-                        .color(c(INK))
-                        .single_line()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .on_edit(|s: &mut State| &mut s.section_name)
-                        .on_submit(|s: &mut State, _tx| s.add_section()),
+                    row()
+                        .w_full()
+                        .h_full()
+                        .pl(12.0)
+                        .pr(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            text_input(&s.section_name, type_::BODY)
+                                .key("section-name")
+                                .label("Section name")
+                                .placeholder("New section name", p.muted)
+                                .color(p.ink)
+                                .single_line()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .on_edit(|s: &mut State| &mut s.section_name)
+                                .on_submit(|s: &mut State, _tx| s.add_section()),
+                        )
+                        .child(
+                            text_button(&p, "save-section", "Add", p.ink)
+                                .on_press(|s: &mut State, _tx: &mut Tx| s.add_section()),
+                        ),
                 )
-                .child(
-                    text_button("save-section", "Add", INK)
-                        .on_press(|s: &mut State, _tx: &mut Tx| s.add_section()),
-                ),
+                .child(section_highlight)
+                .child(section_outline),
         );
 
     let visible = s.visible();
@@ -3881,17 +4781,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         .child(
                             text(section.name.to_uppercase())
                                 .font(type_::SECTION)
-                                .color(c(if section_drop_highlight {
-                                    ACCENT
+                                .color(if section_drop_highlight {
+                                    p.accent
                                 } else {
-                                    MUTED
-                                })),
+                                    p.muted
+                                }),
                         ),
                 )
                 .child(
                     el().grow(1.0)
                         .h(if section_drop_highlight { 2.0 } else { 1.0 })
-                        .fill(c(if section_drop_highlight { ACCENT } else { LINE })),
+                        .fill(if section_drop_highlight {
+                            p.accent
+                        } else {
+                            p.line
+                        }),
                 ),
         );
         if let Some(indices) = visible.get(&section.id) {
@@ -3899,15 +4803,21 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             for &index in indices {
                 let note = &s.store.data.notes[index];
                 let dragging = drag.is_some_and(|d| d.id == note.id);
-                let drop_highlight = drag.is_some_and(|d| match d.target {
-                    Some(target) => {
-                        note.id != d.id
-                            && (target.before == Some(note.id)
-                                || (target.before.is_none()
-                                    && target.section_id == section.id
-                                    && last_note_id == Some(note.id)))
+                let drop_bar = drag.and_then(|d| {
+                    let target = d.target?;
+                    if note.id == d.id {
+                        return None;
                     }
-                    None => false,
+                    if target.before == Some(note.id) {
+                        Some(DropBar::Top)
+                    } else if target.before.is_none()
+                        && target.section_id == section.id
+                        && last_note_id == Some(note.id)
+                    {
+                        Some(DropBar::Bottom)
+                    } else {
+                        None
+                    }
                 });
                 let previews: Vec<Option<AttachmentPreview>> = note
                     .attachments
@@ -3922,8 +4832,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         animations: s.animations,
                         entered: s.entered.contains(&note.id),
                         dragging,
-                        drop_highlight,
+                        drop_bar,
                         previews: &previews,
+                        palette: p,
                     },
                 ));
             }
@@ -3941,7 +4852,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .h_full()
                 .pt(top_inset)
                 .pb(bottom_inset)
-                .child(sketch_panel(s, cx.is_full_screen(), false, s.animations))
+                .child(sketch_panel(
+                    s,
+                    &p,
+                    cx.is_full_screen(),
+                    false,
+                    s.animations,
+                ))
         } else {
             notes
                 .scroll(ScrollSpec::default())
@@ -3956,9 +4873,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .clip_rounded(0.0)
         });
 
-    // Composer: compact glass pill when closed (matching the search bar's
-    // vertical rhythm and leading icon), expanding cleanly into a structured
-    // multiline draft card with compact attachment rows and an action footer.
     let composer_open = s.composer_is_open();
     let composer_dirty =
         s.editing.is_some() || !s.pending.is_empty() || !s.composer.text.is_empty();
@@ -3967,8 +4881,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         text_input(&s.composer, type_::BODY)
             .key("composer")
             .label("Note or prompt")
-            .placeholder(placeholder, c(MUTED))
-            .color(c(INK))
+            .placeholder(placeholder, p.muted)
+            .color(p.ink)
             .w_full()
             .return_inserts_newline(true)
             .on_edit(|s: &mut State| &mut s.composer)
@@ -3978,14 +4892,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     s.composer_open = true;
                 }
             })
-            // Image/file paste attaches to the draft; text-only paste falls
-            // through to the editor. An image pasted with caption text still
-            // lets the text in (returns false) while attaching the image.
             .on_input_paste(|s: &mut State, content, _tx| {
                 if let Some(image) = content.image() {
                     let has_text = !content.text().is_empty();
                     if let Err(e) = s.attach_image_bytes("Pasted image.png", image.png()) {
-                        s.status = e;
+                        s.set_status(e);
                     }
                     return !has_text;
                 }
@@ -4011,8 +4922,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     el().radius(6.0)
                         .px(6.0)
                         .py(2.0)
-                        .fill(c(ACCENT).alpha(0.12))
-                        .child(text("Editing note").font(small()).color(c(ACCENT))),
+                        .fill(p.accent.alpha(0.14))
+                        .child(text("Editing note").font(small()).color(p.accent)),
                 ),
         );
     }
@@ -4028,14 +4939,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         s.composer_open = true;
                         tx.focus("composer", false);
                     })
-                    .child(chrome_icon(ChromeIcon::Plus)),
+                    .child(chrome_icon_colored(ChromeIcon::Plus, p.muted)),
             )
             .child(el().grow(1.0).min_w(0.0).child(composer_field)),
     );
     if s.drop_hover && !s.drawing_open {
         composer_col = composer_col.child(
             el().pt(6.0)
-                .child(text("Drop to attach").font(small()).color(c(ACCENT))),
+                .child(text("Drop to attach").font(small()).color(p.accent)),
         );
     }
     if !s.pending.is_empty() {
@@ -4050,9 +4961,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .size(22.0, 22.0)
                 .radius(11.0)
                 .center()
-                .hover_fill(c("#dce1e5"))
+                .hover_fill(p.button_hover)
                 .on_press(move |s: &mut State| s.remove_pending(&remove_id))
-                .child(text("×").font(type_::LABEL).color(c(MUTED)));
+                .child(text("×").font(type_::LABEL).color(p.muted));
             let meta = col()
                 .grow(1.0)
                 .min_w(0.0)
@@ -4060,38 +4971,40 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text(attachment.name.clone())
                         .font(type_::LABEL)
-                        .color(c(INK)),
+                        .color(p.ink),
                 )
                 .child(
                     text(format_bytes(attachment.size))
                         .font(small())
-                        .color(c(MUTED)),
+                        .color(p.muted),
                 );
             let row_el = match &preview {
                 Some(preview) => row()
                     .key(format!("pending/{}", attachment.id))
                     .w_full()
                     .radius(10.0)
-                    .fill(c("#ffffff").alpha(0.62))
-                    .border(0.5, c(LINE))
+                    .fill(p.pending_row_fill)
+                    .border(0.5, p.line)
                     .px(6.0)
                     .py(5.0)
                     .gap(8.0)
                     .center_y()
-                    .child(attachment_thumb_sized(preview, 52.0, 38.0, 26.0, 6.0))
+                    .child(attachment_thumb_sized(
+                        preview, 52.0, 38.0, 26.0, 6.0, p.line,
+                    ))
                     .child(meta)
                     .child(remove_btn),
                 None => row()
                     .key(format!("pending/{}", attachment.id))
                     .w_full()
                     .radius(10.0)
-                    .fill(c("#ffffff").alpha(0.62))
-                    .border(0.5, c(LINE))
+                    .fill(p.pending_row_fill)
+                    .border(0.5, p.line)
                     .px(8.0)
                     .py(6.0)
                     .gap(8.0)
                     .center_y()
-                    .child(text("↗").font(type_::LABEL).color(c(ACCENT)))
+                    .child(text("↗").font(type_::LABEL).color(p.accent))
                     .child(meta)
                     .child(remove_btn),
             };
@@ -4099,8 +5012,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         composer_col = composer_col.child(pending_list);
     }
-    // Always-mounted footer wrapper: animates height/opacity cleanly with
-    // zero dead vertical space when closed.
     let mut toolbar_row = row()
         .key("composer-toolbar")
         .w_full()
@@ -4108,12 +5019,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .gap(2.0)
         .center_y()
         .child(
-            text_button("attach", "+ File", MUTED)
+            text_button(&p, "attach", "+ File", p.muted)
                 .radius(8.0)
                 .on_press(|s: &mut State, tx: &mut Tx| s.attach_files(tx)),
         )
         .child(
-            text_button("sketch", "Sketch", MUTED)
+            text_button(&p, "sketch", "Sketch", p.muted)
                 .radius(8.0)
                 .on_press(|s: &mut State| {
                     if s.sketch_window_open {
@@ -4127,7 +5038,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     if composer_dirty {
         toolbar_row = toolbar_row.child(
             el().key("clear-draft-wrap").child(
-                text_button("clear-draft", "Clear", MUTED)
+                text_button(&p, "clear-draft", "Clear", p.muted)
                     .label("Clear draft")
                     .radius(8.0)
                     .on_press(|s: &mut State, tx: &mut Tx| s.clear_draft(tx)),
@@ -4141,8 +5052,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             .radius(9.0)
             .px(10.0)
             .py(4.0)
-            .fill(c(ACCENT))
-            .hover_fill(c("#0066d6"))
+            .fill(p.accent)
+            .hover_fill(p.accent_hover)
             .on_press(|s: &mut State, tx: &mut Tx| s.save_note(tx))
             .child(
                 text(if s.editing.is_some() {
@@ -4164,7 +5075,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .pt(8.0)
                 .gap(6.0)
-                .child(el().w_full().h(1.0).fill(c("#000000").alpha(0.07)))
+                .child(el().w_full().h(1.0).fill(p.composer_divider))
                 .child(toolbar_row),
         );
     if s.animations {
@@ -4174,17 +5085,18 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     composer_col = composer_col.child(toolbar_wrap);
     let (composer_highlight, composer_outline) =
-        glass_chrome_overlays("composer", GLASS_PILL_RADIUS);
+        glass_chrome_overlays(&p, "composer", GLASS_PILL_RADIUS);
     let mut composer_card = el()
         .key("composer-card")
         .w_full()
         .radius(GLASS_PILL_RADIUS)
         .clip_rounded(GLASS_PILL_RADIUS)
         .child(glass_fill(
-            gfx::GLASS_COMPOSER,
+            &p,
+            composer_mark,
             GLASS_PILL_RADIUS,
-            0.02,
-            0.72,
+            p.glass_frost,
+            p.glass_veil,
         ))
         .child(el().w_full().px(10.0).py(9.0).child(composer_col))
         .child(composer_highlight)
@@ -4196,7 +5108,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .w_full()
                 .h_full()
                 .radius(GLASS_PILL_RADIUS)
-                .border(2.0, c(ACCENT))
+                .border(2.0, p.accent)
                 .inert(),
         );
     }
@@ -4214,17 +5126,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .radius(outer)
         .clip_rounded(outer)
-        .border(0.5, c(WINDOW_BORDER))
-        .fill(c(BG))
-        // Paste with no field focused: images/files attach to the draft when
-        // not sketching; text-only pastes keep the existing ignored behavior.
+        .border(0.5, p.window_border)
+        .fill(p.bg)
+        // Paste with no field focused: images load onto sketch canvas when
+        // sketching, otherwise images/files attach to the draft.
         .on_paste_content(|s: &mut State, content, _tx: &mut Tx| {
             if s.drawing_open {
+                if let Some(image) = content.image()
+                    && let Err(e) = s.set_sketch_background_png(image.png().to_vec())
+                {
+                    s.set_status(e.to_string());
+                }
                 return;
             }
             if let Some(image) = content.image() {
                 if let Err(e) = s.attach_image_bytes("Pasted image.png", image.png()) {
-                    s.status = e;
+                    s.set_status(e);
                 }
             } else if !content.files().is_empty() {
                 let files = content.files().to_vec();
@@ -4249,6 +5166,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     }
     if s.section_switch_open {
         let matches = s.section_switch_matches();
+        let selected_idx = if matches.is_empty() {
+            0
+        } else {
+            s.section_switch_index.min(matches.len().min(6) - 1)
+        };
         let mut panel = col().key("section-switch-panel").w_full().gap(2.0).child(
             row()
                 .key("section-switch-field-row")
@@ -4259,13 +5181,16 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     text_input(&s.section_switch_query, type_::BODY)
                         .key("section-switch")
                         .label("Switch section")
-                        .placeholder("Switch section", c(MUTED))
-                        .color(c(INK))
+                        .placeholder("Switch section", p.muted)
+                        .color(p.ink)
                         .single_line()
                         .grow(1.0)
                         .min_w(0.0)
                         .on_edit(|s: &mut State| &mut s.section_switch_query)
-                        .on_submit(|s: &mut State, _tx: &mut Tx| s.pick_first_switch_match()),
+                        .on_input_change(|s: &mut State, _| {
+                            s.section_switch_index = 0;
+                        })
+                        .on_submit(|s: &mut State, _tx: &mut Tx| s.pick_selected_switch_match()),
                 ),
         );
         if matches.is_empty() {
@@ -4273,12 +5198,13 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 el().key("section-switch-empty")
                     .px(8.0)
                     .py(6.0)
-                    .child(text("No matching section").font(small()).color(c(MUTED))),
+                    .child(text("No matching section").font(small()).color(p.muted)),
             );
         }
-        for &id in matches.iter().take(6) {
+        for (idx, &id) in matches.iter().take(6).enumerate() {
             let section = s.store.data.sections.iter().find(|x| x.id == id).unwrap();
             let active = section.id == s.store.data.settings.active_section;
+            let highlighted = idx == selected_idx;
             let name = section.name.clone();
             panel = panel.child(
                 el().key(format!("switch-to-{id}"))
@@ -4286,12 +5212,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .label(name.clone())
                     .w_full()
                     .radius(8.0)
-                    .fill(if active {
-                        c("#dce9f7")
+                    .fill(if highlighted {
+                        p.active_row
+                    } else if active {
+                        p.accent.alpha(0.08)
                     } else {
                         Color::TRANSPARENT
                     })
-                    .hover_fill(c("#dce1e5"))
+                    .hover_fill(p.button_hover)
                     .px(8.0)
                     .py(6.0)
                     .on_press(move |s: &mut State, _tx: &mut Tx| s.switch_section(id))
@@ -4300,48 +5228,185 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             .w_full()
                             .gap(8.0)
                             .center_y()
-                            .child(text(name).font(type_::BODY).color(c(INK)))
+                            .child(text(name).font(type_::BODY).color(p.ink))
                             .child(el().grow(1.0))
                             .child(
                                 text(if active { "Active" } else { "" })
                                     .font(small())
-                                    .color(c(MUTED)),
+                                    .color(p.muted),
                             ),
                     ),
             );
         }
         let switch_top = HEADER_BAND + if s.section_open { SECTION_BAND } else { 0.0 };
+        let (switch_highlight, switch_outline) = glass_chrome_overlays(&p, "section-switch", 14.0);
         root = root.child(
             el().key("section-switch-wrap")
                 .w_full()
-                .px(12.0)
+                .px(14.0)
                 .child(
                     el().w_full()
-                        .radius(12.0)
-                        .border(0.5, c(WINDOW_BORDER))
-                        .fill(c(CARD))
-                        .px(8.0)
-                        .py(8.0)
-                        .child(panel),
+                        .radius(14.0)
+                        .clip_rounded(14.0)
+                        .child(glass_fill(
+                            &p,
+                            popover_mark,
+                            14.0,
+                            p.glass_frost.max(0.08),
+                            0.82,
+                        ))
+                        .child(el().w_full().px(8.0).py(8.0).child(panel))
+                        .child(switch_highlight)
+                        .child(switch_outline),
                 )
                 .pin(Some(0.0), Some(switch_top), Some(0.0), None),
         );
     }
     let mut bottom_dock = col().key("bottom-dock").w_full();
     if !s.status.is_empty() {
+        let (toast_highlight, toast_outline) = glass_chrome_overlays(&p, "toast", 12.0);
         bottom_dock = bottom_dock.child(
-            el().key("status-wrap").w_full().px(12.0).pb(8.0).child(
+            el().key("status-wrap").w_full().px(14.0).pb(8.0).child(
                 el().w_full()
-                    .radius(8.0)
-                    .fill(c("#dce2e6"))
-                    .px(12.0)
-                    .py(8.0)
-                    .child(text(s.status.clone()).font(small()).color(c(INK))),
+                    .radius(12.0)
+                    .clip_rounded(12.0)
+                    .child(glass_fill(
+                        &p,
+                        popover_mark,
+                        12.0,
+                        p.glass_frost.max(0.06),
+                        0.78,
+                    ))
+                    .child(
+                        el().w_full()
+                            .px(12.0)
+                            .py(7.0)
+                            .child(text(s.status.clone()).font(small()).color(p.ink)),
+                    )
+                    .child(toast_highlight)
+                    .child(toast_outline),
             ),
         );
     }
     bottom_dock = bottom_dock.child(composer);
-    root.child(bottom_dock.pin(Some(0.0), None, Some(0.0), Some(0.0)))
+    root = root.child(bottom_dock.pin(Some(0.0), None, Some(0.0), Some(0.0)));
+
+    if let Some(attachment) = s.lightbox.clone() {
+        let preview = lightbox_preview_for(s, &attachment);
+        let attachment_id = attachment.id.clone();
+        let copy_id = attachment_id.clone();
+        let open_id = attachment_id.clone();
+        let (modal_highlight, modal_outline) = glass_chrome_overlays(&p, "lightbox-card", 14.0);
+        let modal_body = col()
+            .w_full()
+            .gap(10.0)
+            .px(12.0)
+            .py(12.0)
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().grow(1.0).min_w(0.0).clip_soft(0.0).child(
+                            text(attachment.name.clone())
+                                .font(type_::LABEL)
+                                .color(p.ink),
+                        ),
+                    )
+                    .child(
+                        text_button(&p, "lightbox-close", "×", p.muted)
+                            .on_press(|s: &mut State| s.lightbox = None),
+                    ),
+            )
+            .child(match preview {
+                Some(prev) => el()
+                    .w_full()
+                    .h(260.0)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .fill(p.sketch_canvas_bg)
+                    .border(1.0, p.line)
+                    .child(
+                        el().w_full()
+                            .h_full()
+                            .pixels_fit(&prev.pixels, SurfaceFit::Fit),
+                    ),
+                None => el()
+                    .w_full()
+                    .h(180.0)
+                    .center()
+                    .child(text("Preview unavailable").font(small()).color(p.muted)),
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text_button(&p, "lightbox-copy", "Copy image", p.ink).on_press(
+                            move |s: &mut State, tx: &mut Tx| {
+                                let Some(cache) = s.cache.as_ref() else {
+                                    s.set_status("Image clipboard is available on Windows.");
+                                    return;
+                                };
+                                let Ok(path) = s.store.attachment_path(&copy_id) else {
+                                    s.set_status("Image file not found.");
+                                    return;
+                                };
+                                match std::fs::read(&path)
+                                    .ok()
+                                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                                {
+                                    Some(img) => {
+                                        let rgba = img.to_rgba8();
+                                        let (w, h) = rgba.dimensions();
+                                        let cached = cache.rgba(w, h, rgba.into_raw());
+                                        tx.copy_image(&cached);
+                                        s.set_status("Image copied.");
+                                    }
+                                    None => s.set_status("Could not decode image."),
+                                }
+                            },
+                        ),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        text_button(&p, "lightbox-open", "Open externally", p.accent).on_press(
+                            move |s: &mut State, tx: &mut Tx| {
+                                if let Ok(path) = s.store.attachment_path(&open_id)
+                                    && let Err(e) = tx.open_path(path)
+                                {
+                                    s.set_status(e.to_string());
+                                }
+                            },
+                        ),
+                    ),
+            );
+        let overlay = el()
+            .key("lightbox-backdrop")
+            .w_full()
+            .h_full()
+            .fill(Color::BLACK.alpha(0.45))
+            .center()
+            .px(20.0)
+            .py(20.0)
+            .on_press(|s: &mut State| s.lightbox = None)
+            .child(
+                el().key("lightbox-card")
+                    .w_full()
+                    .max_w(680.0)
+                    .radius(14.0)
+                    .clip_rounded(14.0)
+                    .child(glass_fill(&p, popover_mark, 14.0, 0.14, 0.88))
+                    .child(modal_body)
+                    .child(modal_highlight)
+                    .child(modal_outline)
+                    .on_press(|_s: &mut State| {}),
+            );
+        root = root.child(overlay.pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)));
+    }
+    root
 }
 
 fn main() {
@@ -4432,6 +5497,7 @@ fn main() {
                     tool: Tool::Text,
                     text: "Label".into(),
                     font_size: DEFAULT_TEXT_SIZE,
+                    width: 0.0,
                 });
                 // A short pen stroke the eraser removes in the demo.
                 s.sketch.strokes.push(Stroke::new(
@@ -4444,6 +5510,49 @@ fn main() {
                     vec![(0.70, 0.90), (0.82, 0.90)],
                     0x30363b,
                 ));
+            }),
+            ("dark-mode", |s: &mut State| {
+                s.theme_choice = ThemeChoice::Dark;
+                let _ = s.store.add(
+                    "# Dark theme preview\n\nSome **bold**, `inline_code()`, and [a link](https://opencode.ai).\n\n- Crisp contrast on `#1e2328` cards\n- Liquid glass pills stay subtle".into(),
+                    String::new(),
+                    vec![],
+                );
+                let _ = s.store.add(
+                    "Review keyboard triage: `Down`/`Up`, `Space`, `E`, `Ctrl+1..9`.".into(),
+                    String::new(),
+                    vec![],
+                );
+            }),
+            ("dark-sketch", |s: &mut State| {
+                s.theme_choice = ThemeChoice::Dark;
+                s.drawing_open = true;
+                s.sketch.strokes.push(Stroke::with_width(
+                    Tool::Pen,
+                    vec![(0.10, 0.60), (0.35, 0.28), (0.60, 0.56), (0.88, 0.34)],
+                    0x262b2e,
+                    STROKE_WIDTH_M,
+                ));
+                s.sketch.strokes.push(Stroke::with_width(
+                    Tool::Box,
+                    vec![(0.60, 0.16), (0.84, 0.70)],
+                    0x007aff,
+                    STROKE_WIDTH_S,
+                ));
+                s.sketch.strokes.push(Stroke::with_width(
+                    Tool::Arrow,
+                    vec![(0.42, 0.82), (0.82, 0.58)],
+                    0xc05555,
+                    STROKE_WIDTH_L,
+                ));
+                s.sketch.strokes.push(Stroke {
+                    points: vec![(0.12, 0.12)],
+                    color: 0x262b2e,
+                    tool: Tool::Text,
+                    text: "Callout".into(),
+                    font_size: DEFAULT_TEXT_SIZE,
+                    width: 0.0,
+                });
             }),
         ],
         ..AppSpec::new("OpenCopper", (360.0, 640.0), init, view)
@@ -4567,9 +5676,12 @@ mod tests {
             settings_window: None,
             sketch_window: None,
             sketch_window_open: false,
+            theme_choice: ThemeChoice::System,
+            system_dark: false,
             selected: HashSet::new(),
             collapsed: HashSet::new(),
             status: String::new(),
+            status_expires: None,
             search: TextEdit::default(),
             composer: TextEdit::default(),
             section_name: TextEdit::default(),
@@ -4577,6 +5689,7 @@ mod tests {
             section_open: false,
             section_switch_open: false,
             section_switch_query: TextEdit::default(),
+            section_switch_index: 0,
             recording_chord: None,
             drawing_open: false,
             editing: None,
@@ -4592,6 +5705,8 @@ mod tests {
             section_rects: HashMap::new(),
             note_drag: None,
             drop_hover: false,
+            lightbox: None,
+            lightbox_preview: std::cell::RefCell::new(None),
             attachment_previews: std::cell::RefCell::new(HashMap::new()),
         }
     }
@@ -4746,7 +5861,7 @@ mod tests {
         let matches = s.section_switch_matches();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0], s.store.data.sections[0].id);
-        s.pick_first_switch_match();
+        s.pick_selected_switch_match();
         assert_eq!(s.store.data.settings.active_section, matches[0]);
         assert!(!s.section_switch_open);
         s.open_section_switcher();
@@ -5093,6 +6208,7 @@ mod tests {
             tool: Tool::Text,
             text: "Hi".into(),
             font_size: DEFAULT_TEXT_SIZE,
+            width: 0.0,
         });
         let png = sketch.png().unwrap();
         let image = image::load_from_memory(&png).unwrap().to_rgba8();
@@ -5179,6 +6295,7 @@ mod tests {
             tool: Tool::Text,
             text: "Gone".into(),
             font_size: DEFAULT_TEXT_SIZE,
+            width: 0.0,
         });
         with_text
             .strokes
@@ -5220,6 +6337,7 @@ mod tests {
             tool: Tool::Text,
             text: "Label".into(),
             font_size: DEFAULT_TEXT_SIZE,
+            width: 0.0,
         });
         sketch
             .strokes
@@ -5233,5 +6351,146 @@ mod tests {
         assert_eq!(loaded.strokes[2].text, "Label");
         assert_eq!(loaded.strokes[2].font_size, DEFAULT_TEXT_SIZE);
         assert_eq!(loaded.strokes[3].tool, Tool::Eraser);
+    }
+
+    #[test]
+    fn theme_choice_resolves_light_and_dark_palettes() {
+        assert!(!ThemeChoice::System.is_dark(false));
+        assert!(ThemeChoice::System.is_dark(true));
+        assert!(!ThemeChoice::Light.is_dark(true));
+        assert!(ThemeChoice::Dark.is_dark(false));
+
+        let light = Palette::for_theme(ThemeChoice::Light, false);
+        let dark = Palette::for_theme(ThemeChoice::Dark, false);
+        assert!(!light.is_dark);
+        assert!(dark.is_dark);
+        assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.card, dark.card);
+        assert_ne!(light.ink, dark.ink);
+    }
+
+    #[test]
+    fn section_switch_index_navigates_and_resets() {
+        let mut s = test_state();
+        s.store.section("Archive".into()).unwrap();
+        s.store.section("Later".into()).unwrap();
+        s.open_section_switcher();
+        assert_eq!(s.section_switch_index, 0);
+        s.step_section_switch(1);
+        assert_eq!(s.section_switch_index, 1);
+        s.step_section_switch(1);
+        assert_eq!(s.section_switch_index, 2);
+        // Wraps cleanly around.
+        s.step_section_switch(1);
+        assert_eq!(s.section_switch_index, 0);
+        s.step_section_switch(-1);
+        assert_eq!(s.section_switch_index, 2);
+        // Picking selects the highlighted match.
+        let expected = s.store.data.sections[2].id;
+        s.pick_selected_switch_match();
+        assert_eq!(s.store.data.settings.active_section, expected);
+        assert_eq!(s.section_switch_index, 0);
+        assert!(!s.section_switch_open);
+    }
+
+    #[test]
+    fn sketch_width_compat_and_background_compositing() {
+        let legacy: Stroke =
+            serde_json::from_str(r#"{"points":[[0.1,0.1],[0.9,0.1]],"color":123,"tool":"Line"}"#)
+                .unwrap();
+        assert_eq!(legacy.width, 0.0);
+        assert_eq!(legacy.effective_width(), 7.0);
+
+        let mut thin = Sketch::default();
+        thin.strokes.push(Stroke::with_width(
+            Tool::Line,
+            vec![(0.1, 0.5), (0.9, 0.5)],
+            0x000000,
+            STROKE_WIDTH_S,
+        ));
+        let mut thick = Sketch::default();
+        thick.strokes.push(Stroke::with_width(
+            Tool::Line,
+            vec![(0.1, 0.5), (0.9, 0.5)],
+            0x000000,
+            STROKE_WIDTH_L,
+        ));
+        let count_dark = |img: &image::RgbaImage| img.pixels().filter(|p| p.0[0] < 100).count();
+        assert!(count_dark(&thick.raster()) > count_dark(&thin.raster()));
+
+        // Background PNG compositing preserves background color and overlays strokes.
+        let mut bg_png = Vec::new();
+        image::RgbaImage::from_pixel(320, 200, image::Rgba([20, 120, 220, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut bg_png),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mut s = test_state();
+        s.set_sketch_background_png(bg_png).unwrap();
+        assert!(s.drawing_open);
+        assert!(s.sketch.has_background());
+        s.sketch.strokes.push(Stroke::with_width(
+            Tool::Line,
+            vec![(0.1, 0.5), (0.9, 0.5)],
+            0xff0000,
+            STROKE_WIDTH_L,
+        ));
+        let out = s.sketch.raster();
+        assert_eq!(out.dimensions(), (960, 640));
+        // Background blue remains away from the red stroke.
+        let bg_px = out.get_pixel(480, 160).0;
+        assert!(
+            bg_px[2] > 180 && bg_px[0] < 60,
+            "expected blue bg, got {bg_px:?}"
+        );
+        // Red stroke sits on top of background.
+        let fg_px = out.get_pixel(480, 320).0;
+        assert!(
+            fg_px[0] > 200 && fg_px[2] < 60,
+            "expected red stroke, got {fg_px:?}"
+        );
+    }
+
+    #[test]
+    fn keyboard_triage_section_jump_and_lightbox_escape_priority() {
+        let mut s = test_state();
+        s.show_done = true;
+        s.store.section("Later".into()).unwrap();
+        let sec2 = s.store.data.sections[1].id;
+        let n1 = s.store.data.notes[0].id;
+        let n2 = s.store.data.notes[1].id;
+        let n3 = s
+            .store
+            .add("Third note in Later".into(), String::new(), vec![])
+            .unwrap();
+
+        // Down from none selects first; steps cleanly across sections.
+        assert!(s.step_selection(1));
+        assert!(s.selected.contains(&n1));
+        assert!(s.step_selection(1));
+        assert!(s.selected.contains(&n2));
+        assert!(s.step_selection(1));
+        assert!(s.selected.contains(&n3));
+        // Up returns to previous note.
+        assert!(s.step_selection(-1));
+        assert!(s.selected.contains(&n2));
+
+        // Ctrl+1..9 section jump helper.
+        assert!(s.jump_to_section_index(2));
+        assert_eq!(s.store.data.settings.active_section, sec2);
+        assert!(!s.jump_to_section_index(9));
+
+        // Lightbox has highest priority in escape_ladder.
+        s.section_switch_open = true;
+        s.drawing_open = true;
+        s.lightbox = Some(Attachment {
+            id: "fake.png".into(),
+            name: "fake.png".into(),
+            size: 10,
+        });
+        assert!(s.escape_ladder());
+        assert!(s.lightbox.is_none());
+        assert!(s.section_switch_open, "escape should close lightbox first");
     }
 }
