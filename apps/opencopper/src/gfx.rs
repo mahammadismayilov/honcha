@@ -35,8 +35,8 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
             magnification: 1.04,
             shadow: 0.34,
             rim: 0.09,
-            tint: rgb(0x1e232a),
-            tint_amount: 0.38,
+            tint: rgb(0x3a414b),
+            tint_amount: 0.22,
             ..Default::default()
         }
     } else {
