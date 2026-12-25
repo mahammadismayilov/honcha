@@ -155,14 +155,39 @@ struct Stroke {
     points: Vec<(f32, f32)>,
     color: u32,
     tool: Tool,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    font_size: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+impl Stroke {
+    fn new(tool: Tool, points: Vec<(f32, f32)>, color: u32) -> Self {
+        Self {
+            points,
+            color,
+            tool,
+            text: String::new(),
+            font_size: 0.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 enum Tool {
     Pen,
     Box,
     Ellipse,
+    Line,
+    Arrow,
+    Text,
+    Eraser,
 }
+
+/// Default normalized text height (fraction of the 640px export height).
+const DEFAULT_TEXT_SIZE: f32 = 0.055;
+const SKETCH_W: f32 = 960.0;
+const SKETCH_H: f32 = 640.0;
 
 /// Vector sketch draft. Strokes live in normalized world coordinates
 /// (0..1 = the 960x640 export frame; panning may take them outside);
@@ -186,6 +211,12 @@ struct Sketch {
     view_size: (f32, f32),
     #[serde(skip)]
     active: bool,
+    /// In-progress text label being typed for the Text tool.
+    #[serde(skip)]
+    text_edit: TextEdit,
+    /// World point where the in-progress text label was placed.
+    #[serde(skip)]
+    text_anchor: Option<(f32, f32)>,
 }
 
 fn default_zoom() -> f32 {
@@ -203,17 +234,16 @@ impl Default for Sketch {
             pan_start: (0.0, 0.0),
             view_size: (0.0, 0.0),
             active: false,
+            text_edit: TextEdit::default(),
+            text_anchor: None,
         }
     }
 }
 
 impl Sketch {
     fn down(&mut self, p: (f32, f32)) {
-        self.strokes.push(Stroke {
-            points: vec![p],
-            color: self.color,
-            tool: self.tool,
-        });
+        self.strokes
+            .push(Stroke::new(self.tool, vec![p], self.color));
         self.active = true;
     }
 
@@ -237,28 +267,37 @@ impl Sketch {
 
     fn raster(&self) -> image::RgbaImage {
         let mut image = image::RgbaImage::from_pixel(960, 640, image::Rgba([255, 255, 255, 255]));
-        for stroke in &self.strokes {
-            let points = path_points(stroke);
+        let font = load_sketch_font();
+        for &index in &effective_stroke_indices(&self.strokes) {
+            let stroke = &self.strokes[index];
             let color = image::Rgba([
                 ((stroke.color >> 16) & 255) as u8,
                 ((stroke.color >> 8) & 255) as u8,
                 (stroke.color & 255) as u8,
                 255,
             ]);
-            for pair in points.windows(2) {
-                let (x0, y0) = (pair[0].0 * 959., pair[0].1 * 639.);
-                let (x1, y1) = (pair[1].0 * 959., pair[1].1 * 639.);
-                let count = ((x1 - x0).abs().max((y1 - y0).abs()) as usize).max(1);
-                for i in 0..=count {
-                    let t = i as f32 / count as f32;
-                    let (x, y) = ((x0 + (x1 - x0) * t) as i32, (y0 + (y1 - y0) * t) as i32);
-                    for dx in -2..=2 {
-                        for dy in -2..=2 {
-                            if dx * dx + dy * dy <= 4
-                                && (0..960).contains(&(x + dx))
-                                && (0..640).contains(&(y + dy))
-                            {
-                                image.put_pixel((x + dx) as u32, (y + dy) as u32, color);
+            if stroke.tool == Tool::Text {
+                if let Some(font) = &font {
+                    draw_text_into(&mut image, stroke, font);
+                }
+                continue;
+            }
+            for points in stroke_segments(stroke) {
+                for pair in points.windows(2) {
+                    let (x0, y0) = (pair[0].0 * 959., pair[0].1 * 639.);
+                    let (x1, y1) = (pair[1].0 * 959., pair[1].1 * 639.);
+                    let count = ((x1 - x0).abs().max((y1 - y0).abs()) as usize).max(1);
+                    for i in 0..=count {
+                        let t = i as f32 / count as f32;
+                        let (x, y) = ((x0 + (x1 - x0) * t) as i32, (y0 + (y1 - y0) * t) as i32);
+                        for dx in -2..=2 {
+                            for dy in -2..=2 {
+                                if dx * dx + dy * dy <= 4
+                                    && (0..960).contains(&(x + dx))
+                                    && (0..640).contains(&(y + dy))
+                                {
+                                    image.put_pixel((x + dx) as u32, (y + dy) as u32, color);
+                                }
                             }
                         }
                     }
@@ -282,23 +321,25 @@ impl Sketch {
 
     fn shape(&self) -> Shape {
         let mut shape = Shape::new();
-        for stroke in &self.strokes {
-            let points = path_points(stroke);
-            if points.len() < 2 {
-                continue;
-            }
-            let scaled: Vec<[f32; 2]> = points
-                .iter()
-                .map(|(x, y)| {
-                    [
-                        (x - self.pan.0) * self.zoom * 960.0,
-                        (y - self.pan.1) * self.zoom * 640.0,
-                    ]
-                })
-                .collect();
+        for &index in &effective_stroke_indices(&self.strokes) {
+            let stroke = &self.strokes[index];
             let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
-            // ~2.5pt at canvas size, expressed in 960x640 view_box units.
-            shape = shape.stroke(scaled, 7.0, color);
+            for points in stroke_segments(stroke) {
+                if points.len() < 2 {
+                    continue;
+                }
+                let scaled: Vec<[f32; 2]> = points
+                    .iter()
+                    .map(|(x, y)| {
+                        [
+                            (x - self.pan.0) * self.zoom * 960.0,
+                            (y - self.pan.1) * self.zoom * 640.0,
+                        ]
+                    })
+                    .collect();
+                // ~2.5pt at canvas size, expressed in 960x640 view_box units.
+                shape = shape.stroke(scaled, 7.0, color);
+            }
         }
         shape.view_box(960.0, 640.0)
     }
@@ -315,7 +356,11 @@ fn load_sketch(dir: &std::path::Path) -> Sketch {
         .unwrap_or_default()
 }
 
-fn path_points(s: &Stroke) -> Vec<(f32, f32)> {
+/// Polyline segments in normalized world coordinates for a stroke.
+/// Pen -> its points; Box -> closed box; Ellipse -> closed 64-point ellipse;
+/// Line -> [a, b]; Arrow -> shaft [a, b] plus two wing segments meeting at b;
+/// Text and Eraser -> empty (text renders separately, erasers are operations).
+fn stroke_segments(s: &Stroke) -> Vec<Vec<(f32, f32)>> {
     let Some(a) = s.points.first().copied() else {
         return vec![];
     };
@@ -323,21 +368,205 @@ fn path_points(s: &Stroke) -> Vec<(f32, f32)> {
     match s.tool {
         Tool::Pen => {
             if s.points.len() == 1 {
-                vec![a, (a.0 + 0.001, a.1 + 0.001)]
+                vec![vec![a, (a.0 + 0.001, a.1 + 0.001)]]
             } else {
-                s.points.clone()
+                vec![s.points.clone()]
             }
         }
-        Tool::Box => vec![a, (b.0, a.1), b, (a.0, b.1), a],
-        Tool::Ellipse => (0..=64)
-            .map(|i| {
-                let angle = i as f32 / 64. * std::f32::consts::TAU;
-                (
-                    0.5 * (a.0 + b.0) + 0.5 * (b.0 - a.0) * angle.cos(),
-                    0.5 * (a.1 + b.1) + 0.5 * (b.1 - a.1) * angle.sin(),
-                )
-            })
-            .collect(),
+        Tool::Box => vec![vec![a, (b.0, a.1), b, (a.0, b.1), a]],
+        Tool::Ellipse => {
+            vec![
+                (0..=64)
+                    .map(|i| {
+                        let angle = i as f32 / 64. * std::f32::consts::TAU;
+                        (
+                            0.5 * (a.0 + b.0) + 0.5 * (b.0 - a.0) * angle.cos(),
+                            0.5 * (a.1 + b.1) + 0.5 * (b.1 - a.1) * angle.sin(),
+                        )
+                    })
+                    .collect(),
+            ]
+        }
+        Tool::Line => {
+            if a == b {
+                vec![vec![a, (a.0 + 0.001, a.1 + 0.001)]]
+            } else {
+                vec![vec![a, b]]
+            }
+        }
+        Tool::Arrow => {
+            // Arrowhead computed in pixel space so it is not skewed by aspect.
+            let (ax, ay) = (a.0 * SKETCH_W, a.1 * SKETCH_H);
+            let (bx, by) = (b.0 * SKETCH_W, b.1 * SKETCH_H);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len = (dx * dx + dy * dy).sqrt();
+            let shaft_end = if len < 0.01 {
+                (a.0 + 0.001, a.1 + 0.001)
+            } else {
+                b
+            };
+            if len < 0.01 {
+                return vec![vec![a, shaft_end]];
+            }
+            let (ux, uy) = (dx / len, dy / len);
+            let head = 18.0f32;
+            let wing = |sign: f32| {
+                let angle = sign * 150f32.to_radians();
+                let (sin, cos) = angle.sin_cos();
+                let (rx, ry) = (ux * cos - uy * sin, ux * sin + uy * cos);
+                ((bx + rx * head) / SKETCH_W, (by + ry * head) / SKETCH_H)
+            };
+            vec![vec![a, b], vec![wing(1.0), b, wing(-1.0)]]
+        }
+        Tool::Text | Tool::Eraser => vec![],
+    }
+}
+
+/// Effective text height in export pixels for a text stroke.
+fn text_font_px(s: &Stroke) -> f32 {
+    let size = if s.font_size > 0.0 {
+        s.font_size
+    } else {
+        DEFAULT_TEXT_SIZE
+    };
+    (size.max(0.02) * SKETCH_H).max(12.0)
+}
+
+/// Approximate text bounds in export pixel space: (x0, y0, x1, y1).
+fn text_bounds_px(s: &Stroke) -> (f32, f32, f32, f32) {
+    let (ax, ay) = match s.points.first() {
+        Some(p) => (p.0 * SKETCH_W, p.1 * SKETCH_H),
+        None => (0.0, 0.0),
+    };
+    let font_px = text_font_px(s);
+    let width = s.text.chars().count() as f32 * font_px * 0.58;
+    (ax, ay, ax + width, ay + font_px * 1.25)
+}
+
+/// Distance from point `p` to segment `a`-`b` (all in export pixel space).
+fn point_segment_distance(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 <= 0.0 {
+        0.0
+    } else {
+        (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0)
+    };
+    let (cx, cy) = (a.0 + dx * t, a.1 + dy * t);
+    ((p.0 - cx) * (p.0 - cx) + (p.1 - cy) * (p.1 - cy)).sqrt()
+}
+
+/// Indices of strokes visible after applying eraser strokes in order. An
+/// eraser removes earlier non-eraser strokes it hits (within about 14 export
+/// pixels of any sample point); strokes drawn after it are unaffected. Undo
+/// pops the last stroke, so popping an eraser restores what it erased.
+fn effective_stroke_indices(strokes: &[Stroke]) -> Vec<usize> {
+    const ERASER_RADIUS: f32 = 14.0;
+    let mut visible = Vec::new();
+    for (index, stroke) in strokes.iter().enumerate() {
+        if stroke.tool == Tool::Eraser {
+            continue;
+        }
+        let erased = strokes
+            .iter()
+            .enumerate()
+            .filter(|(j, s)| *j > index && s.tool == Tool::Eraser)
+            .any(|(_, eraser)| {
+                let samples: Vec<(f32, f32)> = eraser
+                    .points
+                    .iter()
+                    .map(|p| (p.0 * SKETCH_W, p.1 * SKETCH_H))
+                    .collect();
+                if stroke.tool == Tool::Text {
+                    let (x0, y0, x1, y1) = text_bounds_px(stroke);
+                    return samples.iter().any(|p| {
+                        p.0 >= x0 - ERASER_RADIUS
+                            && p.0 <= x1 + ERASER_RADIUS
+                            && p.1 >= y0 - ERASER_RADIUS
+                            && p.1 <= y1 + ERASER_RADIUS
+                    });
+                }
+                let segments: Vec<Vec<(f32, f32)>> = stroke_segments(stroke)
+                    .into_iter()
+                    .map(|line| {
+                        line.into_iter()
+                            .map(|p| (p.0 * SKETCH_W, p.1 * SKETCH_H))
+                            .collect()
+                    })
+                    .collect();
+                samples.iter().any(|sample| {
+                    segments.iter().any(|line| {
+                        line.windows(2)
+                            .any(|w| point_segment_distance(*sample, w[0], w[1]) <= ERASER_RADIUS)
+                    })
+                })
+            });
+        if !erased {
+            visible.push(index);
+        }
+    }
+    visible
+}
+
+fn load_sketch_font() -> Option<ab_glyph::FontVec> {
+    for path in [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path)
+            && let Ok(font) = ab_glyph::FontVec::try_from_vec(bytes)
+        {
+            return Some(font);
+        }
+    }
+    None
+}
+
+/// Rasterize one text stroke into the export image, alpha-blending glyph
+/// coverage over existing pixels. Never panics on missing glyphs.
+fn draw_text_into(image: &mut image::RgbaImage, stroke: &Stroke, font: &ab_glyph::FontVec) {
+    use ab_glyph::{Font as _, ScaleFont as _};
+    let Some(anchor) = stroke.points.first().copied() else {
+        return;
+    };
+    let font_px = text_font_px(stroke);
+    let scaled = font.as_scaled(ab_glyph::PxScale::from(font_px));
+    let baseline_y = anchor.1 * SKETCH_H + scaled.ascent();
+    let color = (
+        (stroke.color >> 16) & 255,
+        (stroke.color >> 8) & 255,
+        stroke.color & 255,
+    );
+    let mut x_cursor = anchor.0 * SKETCH_W;
+    for ch in stroke.text.chars().take(200) {
+        let glyph_id = scaled.glyph_id(ch);
+        let advance = scaled.h_advance(glyph_id);
+        if glyph_id.0 != 0
+            && let Some(outline) = scaled.outline_glyph(glyph_id.with_scale_and_position(
+                ab_glyph::PxScale::from(font_px),
+                ab_glyph::point(x_cursor, baseline_y),
+            ))
+        {
+            let bounds = outline.px_bounds();
+            outline.draw(|x, y, coverage| {
+                // draw() coordinates are relative to px_bounds.min.
+                let px = x as i32 + bounds.min.x as i32;
+                let py = y as i32 + bounds.min.y as i32;
+                if !(0..960).contains(&px) || !(0..640).contains(&py) || coverage <= 0.0 {
+                    return;
+                }
+                let alpha = coverage.clamp(0.0, 1.0);
+                let pixel = image.get_pixel_mut(px as u32, py as u32);
+                let blend = |src: u32, dst: u8| {
+                    (src as f32 * alpha + dst as f32 * (1.0 - alpha)).round() as u8
+                };
+                pixel[0] = blend(color.0, pixel[0]);
+                pixel[1] = blend(color.1, pixel[1]);
+                pixel[2] = blend(color.2, pixel[2]);
+                pixel[3] = 255;
+            });
+        }
+        x_cursor += advance;
     }
 }
 
@@ -972,7 +1201,31 @@ impl State {
         }
     }
 
+    /// Commit any in-progress sketch text label as a stroke.
+    fn commit_sketch_text(&mut self) {
+        let text = self.sketch.text_edit.text.trim().to_string();
+        if let Some(anchor) = self.sketch.text_anchor.take()
+            && !text.is_empty()
+        {
+            self.sketch.strokes.push(Stroke {
+                points: vec![anchor],
+                color: self.sketch.color,
+                tool: Tool::Text,
+                text,
+                font_size: DEFAULT_TEXT_SIZE,
+            });
+        }
+        self.sketch.text_edit = TextEdit::default();
+        self.persist_sketch();
+    }
+
+    fn cancel_sketch_text(&mut self) {
+        self.sketch.text_anchor = None;
+        self.sketch.text_edit = TextEdit::default();
+    }
+
     fn attach_sketch(&mut self) {
+        self.commit_sketch_text();
         let result = (|| -> anyhow::Result<()> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
@@ -989,6 +1242,7 @@ impl State {
     }
 
     fn copy_sketch_image(&mut self, tx: &mut Tx) {
+        self.commit_sketch_text();
         let (w, h, bytes) = self.sketch.rgba();
         match &self.cache {
             Some(cache) => {
@@ -1026,6 +1280,7 @@ impl State {
     /// the shared State keeps the strokes in sync across both surfaces.
     /// Closing/docking the window reopens the panel (see sketch_on_close).
     fn open_sketch_window(&mut self) {
+        self.commit_sketch_text();
         match &self.sketch_window {
             Some(handle) => {
                 self.sketch_window_open = true;
@@ -1271,7 +1526,9 @@ impl State {
 
     /// Escape ladder (GPUI `escape`): panels first, then selection, then hide.
     fn escape_ladder(&mut self) -> bool {
-        if self.section_switch_open {
+        if self.sketch.text_anchor.is_some() {
+            self.cancel_sketch_text();
+        } else if self.section_switch_open {
             self.section_switch_open = false;
             self.section_switch_query = TextEdit::default();
         } else if self.section_open || self.drawing_open {
@@ -2025,7 +2282,12 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
         if s.sketch.tool == tool {
             b = b.fill(c("#dce1e5"));
         }
-        b.on_press(move |s: &mut State| s.sketch.tool = tool)
+        b.on_press(move |s: &mut State| {
+            if s.sketch.tool == Tool::Text && tool != Tool::Text {
+                s.commit_sketch_text();
+            }
+            s.sketch.tool = tool;
+        })
     };
     let mut colors = row().key("sketch-colors").gap(8.0);
     for (i, color) in [ACCENT, INK, "#64876d", "#557ab1", "#c05555"]
@@ -2084,12 +2346,27 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                     (s.sketch.pan.1 + d.y / d.h.max(1.0) / s.sketch.zoom).clamp(-2.0, 3.0),
                 );
                 match d.phase {
-                    Phase::Down => s.sketch.down(p),
-                    Phase::Up => {
-                        s.sketch.moved(p);
-                        s.persist_sketch();
+                    Phase::Down => {
+                        if s.sketch.tool == Tool::Text {
+                            s.commit_sketch_text();
+                            s.sketch.text_anchor = Some(p);
+                            s.sketch.text_edit = TextEdit::default();
+                            tx.focus("sketch-text-input", false);
+                        } else {
+                            s.sketch.down(p);
+                        }
                     }
-                    _ => s.sketch.moved(p),
+                    Phase::Up => {
+                        if s.sketch.tool != Tool::Text {
+                            s.sketch.moved(p);
+                            s.persist_sketch();
+                        }
+                    }
+                    _ => {
+                        if s.sketch.tool != Tool::Text {
+                            s.sketch.moved(p);
+                        }
+                    }
                 }
             }
         })
@@ -2119,9 +2396,72 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
             }
             true
         });
-    let canvas_el = canvas_el
+    let canvas_el = canvas_el.w_full().h_full();
+    // Text labels and the in-progress text field overlay the canvas. World
+    // point (wx, wy) maps to canvas points (wx - pan) * zoom * (view_w,
+    // view_h), matching the stretched Shape view_box and the drag mapping.
+    let (view_w, view_h) = if s.sketch.view_size.0 > 0.0 && s.sketch.view_size.1 > 0.0 {
+        s.sketch.view_size
+    } else {
+        (384.0, 300.0)
+    };
+    let to_canvas = |p: (f32, f32)| {
+        (
+            (p.0 - s.sketch.pan.0) * s.sketch.zoom * view_w,
+            (p.1 - s.sketch.pan.1) * s.sketch.zoom * view_h,
+        )
+    };
+    let mut canvas_wrap = el()
+        .key("sketch-canvas-wrap")
+        .w_full()
         .grow(1.0)
-        .min_h(if in_window { 200.0 } else { 180.0 });
+        .min_h(if in_window { 200.0 } else { 180.0 })
+        .radius(WINDOW_RADIUS)
+        .clip_rounded(WINDOW_RADIUS)
+        .child(canvas_el);
+    for &index in &effective_stroke_indices(&s.sketch.strokes) {
+        let stroke = &s.sketch.strokes[index];
+        if stroke.tool != Tool::Text {
+            continue;
+        }
+        let Some(anchor) = stroke.points.first().copied() else {
+            continue;
+        };
+        let (sx, sy) = to_canvas(anchor);
+        let size_pt = (text_font_px(stroke) * (view_h / SKETCH_H)).clamp(8.0, 80.0);
+        let color = rune::color::hex(&format!("#{:06x}", stroke.color)).unwrap_or(Color::BLACK);
+        canvas_wrap = canvas_wrap.child(
+            el().key(format!("sketch-text-{index}"))
+                .absolute(sx, sy)
+                .inert()
+                .child(
+                    text(stroke.text.clone())
+                        .font(tok::TextStyle::new(size_pt, 400.0))
+                        .color(color),
+                ),
+        );
+    }
+    if s.sketch.tool == Tool::Text
+        && let Some(anchor) = s.sketch.text_anchor
+    {
+        let (sx, sy) = to_canvas(anchor);
+        let color = rune::color::hex(&format!("#{:06x}", s.sketch.color)).unwrap_or(Color::BLACK);
+        canvas_wrap = canvas_wrap.child(
+            el().key("sketch-text-input-wrap").absolute(sx, sy).child(
+                text_input(&s.sketch.text_edit, type_::BODY)
+                    .key("sketch-text-input")
+                    .label("Sketch text")
+                    .placeholder("Text", c(MUTED))
+                    .color(color)
+                    .single_line()
+                    .w(180.0)
+                    .h(28.0)
+                    .on_edit(|s: &mut State| &mut s.sketch.text_edit)
+                    .on_submit(|s: &mut State, _tx: &mut Tx| s.commit_sketch_text()),
+            ),
+        );
+    }
+    let canvas_el = canvas_wrap;
     let mut panel = col()
         .key("sketch-panel")
         .w_full()
@@ -2154,8 +2494,10 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                     .on_press(move |_s: &mut State, tx: &mut Tx| tx.set_full_screen(!fullscreen)),
                 )
                 .child(
-                    text_button("close-sketch", "×", MUTED)
-                        .on_press(|s: &mut State| s.drawing_open = false),
+                    text_button("close-sketch", "×", MUTED).on_press(|s: &mut State| {
+                        s.commit_sketch_text();
+                        s.drawing_open = false;
+                    }),
                 ),
         );
     }
@@ -2165,12 +2507,28 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                 .key("sketch-tools")
                 .gap(4.0)
                 .child(tool_button("tool-pen", "Pen", Tool::Pen))
+                .child(tool_button("tool-line", "Line", Tool::Line))
+                .child(tool_button("tool-arrow", "Arrow", Tool::Arrow))
                 .child(tool_button("tool-box", "Box", Tool::Box))
                 .child(tool_button("tool-ellipse", "Circle", Tool::Ellipse))
+                .child(tool_button("tool-text", "Text", Tool::Text))
+                .child(tool_button("tool-eraser", "Eraser", Tool::Eraser)),
+        )
+        .child(
+            row()
+                .key("sketch-actions")
+                .gap(4.0)
+                .center_y()
+                .child(colors)
+                .child(el().grow(1.0))
                 .child(
                     text_button("tool-undo", "Undo", MUTED).on_press(|s: &mut State| {
-                        s.sketch.strokes.pop();
-                        s.persist_sketch();
+                        if s.sketch.text_anchor.is_some() {
+                            s.cancel_sketch_text();
+                        } else {
+                            s.sketch.strokes.pop();
+                            s.persist_sketch();
+                        }
                     }),
                 )
                 .child(
@@ -2182,7 +2540,6 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
                     ),
                 ),
         )
-        .child(colors)
         .child(canvas_el)
         .child(
             row()
@@ -2222,6 +2579,7 @@ fn sketch_panel(s: &State, fullscreen: bool, in_window: bool, animations: bool) 
 // ---------------------------------------------------------------------------
 
 fn sketch_on_close(s: &mut State, _tx: &mut Tx) {
+    s.commit_sketch_text();
     // Closing or docking the sketch window returns to the in-app panel.
     s.drawing_open = true;
 }
@@ -3711,16 +4069,44 @@ fn main() {
             }),
             ("sketch-open", |s: &mut State| {
                 s.drawing_open = true;
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Pen,
+                    vec![(0.08, 0.62), (0.32, 0.30), (0.55, 0.55), (0.88, 0.38)],
+                    0x262b2e,
+                ));
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Box,
+                    vec![(0.62, 0.18), (0.84, 0.72)],
+                    0x007aff,
+                ));
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Line,
+                    vec![(0.10, 0.85), (0.42, 0.85)],
+                    0x64876d,
+                ));
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Arrow,
+                    vec![(0.55, 0.88), (0.85, 0.62)],
+                    0xc05555,
+                ));
                 s.sketch.strokes.push(Stroke {
-                    points: vec![(0.08, 0.62), (0.32, 0.30), (0.55, 0.55), (0.88, 0.38)],
+                    points: vec![(0.14, 0.10)],
                     color: 0x262b2e,
-                    tool: Tool::Pen,
+                    tool: Tool::Text,
+                    text: "Label".into(),
+                    font_size: DEFAULT_TEXT_SIZE,
                 });
-                s.sketch.strokes.push(Stroke {
-                    points: vec![(0.62, 0.18), (0.84, 0.72)],
-                    color: 0x007aff,
-                    tool: Tool::Box,
-                });
+                // A short pen stroke the eraser removes in the demo.
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Pen,
+                    vec![(0.70, 0.90), (0.90, 0.90)],
+                    0x557ab1,
+                ));
+                s.sketch.strokes.push(Stroke::new(
+                    Tool::Eraser,
+                    vec![(0.70, 0.90), (0.82, 0.90)],
+                    0x30363b,
+                ));
             }),
         ],
         ..AppSpec::new("OpenCopper", (360.0, 640.0), init, view)
@@ -4185,5 +4571,175 @@ mod tests {
         let (w, h, raw) = sketch.rgba();
         assert_eq!((w, h), (960, 640));
         assert_eq!(raw.len(), 960 * 640 * 4);
+    }
+
+    #[test]
+    fn sketch_line_and_arrow_segments_render() {
+        let line = Stroke::new(Tool::Line, vec![(0.1, 0.5), (0.9, 0.5)], 0xff0000);
+        assert_eq!(stroke_segments(&line), vec![vec![(0.1, 0.5), (0.9, 0.5)]]);
+        let arrow = Stroke::new(Tool::Arrow, vec![(0.1, 0.5), (0.9, 0.5)], 0xff0000);
+        let segments = stroke_segments(&arrow);
+        assert_eq!(segments.len(), 2, "shaft polyline plus wing polyline");
+        assert_eq!(segments[0], vec![(0.1, 0.5), (0.9, 0.5)]);
+        assert_eq!(segments[1][1], (0.9, 0.5));
+        assert_ne!(segments[1][0], segments[1][2], "wings diverge");
+        for segment in &segments {
+            for point in segment {
+                assert!(point.0.is_finite() && point.1.is_finite());
+            }
+        }
+        // Zero-length arrow: no NaN, still a drawable segment.
+        let dot = Stroke::new(Tool::Arrow, vec![(0.5, 0.5), (0.5, 0.5)], 0xff0000);
+        for segment in stroke_segments(&dot) {
+            for point in &segment {
+                assert!(point.0.is_finite() && point.1.is_finite());
+            }
+        }
+        // Raster: shaft midpoint and arrowhead area carry the stroke color.
+        let mut sketch = Sketch::default();
+        sketch.strokes.push(arrow);
+        let image = sketch.raster();
+        let near = |x: u32, y: u32| {
+            (0..=4u32).any(|dx| {
+                (0..=4u32).any(|dy| {
+                    image.get_pixel(x + dx, y + dy).0[0] > 200
+                        && image.get_pixel(x + dx, y + dy).0[1] < 80
+                })
+            })
+        };
+        assert!(near(470, 315), "shaft midpoint painted");
+        assert!(near(844, 307), "arrowhead area painted");
+    }
+
+    #[test]
+    fn sketch_text_rasterizes_into_png() {
+        let font_present = [
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]
+        .iter()
+        .any(|p| std::path::Path::new(p).exists());
+        let mut sketch = Sketch::default();
+        sketch.strokes.push(Stroke {
+            points: vec![(0.2, 0.3)],
+            color: 0xad653f,
+            tool: Tool::Text,
+            text: "Hi".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        });
+        let png = sketch.png().unwrap();
+        let image = image::load_from_memory(&png).unwrap().to_rgba8();
+        assert_eq!(image.dimensions(), (960, 640));
+        if font_present {
+            let target: [i32; 3] = [0xad, 0x65, 0x3f];
+            let found = (180..420).any(|x| {
+                (180..300).any(|y| {
+                    let p = image.get_pixel(x, y).0;
+                    (0..3).all(|i| (i32::from(p[i]) - target[i]).abs() <= 40)
+                })
+            });
+            assert!(found, "text pixels in the stroke color inside label bounds");
+        }
+    }
+
+    #[test]
+    fn sketch_eraser_removes_only_prior_strokes_and_undo_restores() {
+        let mut sketch = Sketch::default();
+        // A: horizontal pen stroke through y=0.5.
+        sketch.strokes.push(Stroke::new(
+            Tool::Pen,
+            vec![(0.1, 0.5), (0.3, 0.5)],
+            0x111111,
+        ));
+        // B: untouched pen stroke at y=0.85.
+        sketch.strokes.push(Stroke::new(
+            Tool::Pen,
+            vec![(0.1, 0.85), (0.3, 0.85)],
+            0x222222,
+        ));
+        // Eraser sampling right along A.
+        sketch.strokes.push(Stroke::new(
+            Tool::Eraser,
+            vec![(0.12, 0.5), (0.25, 0.5)],
+            0x30363b,
+        ));
+        // C: drawn after the eraser, must survive.
+        sketch.strokes.push(Stroke::new(
+            Tool::Pen,
+            vec![(0.1, 0.2), (0.3, 0.2)],
+            0x333333,
+        ));
+        let visible = effective_stroke_indices(&sketch.strokes);
+        assert_eq!(visible, vec![1, 3], "A erased, B and C kept, eraser hidden");
+        // Raster: A midpoint white again, C midpoint painted.
+        let image = sketch.raster();
+        assert_eq!(image.get_pixel(192, 320).0, [255, 255, 255, 255]);
+        assert_ne!(image.get_pixel(192, 128).0, [255, 255, 255, 255]);
+        // Undo pops the last stroke (C here); popping the eraser restores A.
+        sketch.strokes.pop();
+        sketch.strokes.pop();
+        assert_eq!(effective_stroke_indices(&sketch.strokes), vec![0, 1]);
+        // Eraser also removes text it touches.
+        let mut with_text = Sketch::default();
+        with_text.strokes.push(Stroke {
+            points: vec![(0.2, 0.3)],
+            color: 0x111111,
+            tool: Tool::Text,
+            text: "Gone".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        });
+        with_text
+            .strokes
+            .push(Stroke::new(Tool::Eraser, vec![(0.21, 0.32)], 0x30363b));
+        assert!(
+            effective_stroke_indices(&with_text.strokes).is_empty(),
+            "text erased by touching eraser sample"
+        );
+    }
+
+    #[test]
+    fn sketch_draft_json_backwards_compatible() {
+        let old = r#"{"strokes":[
+            {"points":[[0.1,0.2],[0.3,0.4]],"color":123,"tool":"Pen"},
+            {"points":[[0.1,0.1],[0.5,0.5]],"color":456,"tool":"Ellipse"}
+        ],"tool":"Box","color":789}"#;
+        let sketch: Sketch = serde_json::from_str(old).unwrap();
+        assert_eq!(sketch.strokes.len(), 2);
+        assert_eq!(sketch.strokes[0].tool, Tool::Pen);
+        assert_eq!(sketch.strokes[1].tool, Tool::Ellipse);
+        assert!(sketch.strokes[0].text.is_empty());
+        assert_eq!(sketch.strokes[0].font_size, 0.0);
+        assert_eq!(sketch.tool, Tool::Box);
+        // New tools round-trip.
+        let mut sketch = Sketch::default();
+        sketch.strokes.push(Stroke::new(
+            Tool::Line,
+            vec![(0.1, 0.1), (0.9, 0.1)],
+            0x111111,
+        ));
+        sketch.strokes.push(Stroke::new(
+            Tool::Arrow,
+            vec![(0.1, 0.3), (0.9, 0.3)],
+            0x222222,
+        ));
+        sketch.strokes.push(Stroke {
+            points: vec![(0.15, 0.5)],
+            color: 0x333333,
+            tool: Tool::Text,
+            text: "Label".into(),
+            font_size: DEFAULT_TEXT_SIZE,
+        });
+        sketch
+            .strokes
+            .push(Stroke::new(Tool::Eraser, vec![(0.2, 0.5)], 0x444444));
+        let json = serde_json::to_string(&sketch).unwrap();
+        let loaded: Sketch = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.strokes.len(), 4);
+        assert_eq!(loaded.strokes[0].tool, Tool::Line);
+        assert_eq!(loaded.strokes[1].tool, Tool::Arrow);
+        assert_eq!(loaded.strokes[2].tool, Tool::Text);
+        assert_eq!(loaded.strokes[2].text, "Label");
+        assert_eq!(loaded.strokes[2].font_size, DEFAULT_TEXT_SIZE);
+        assert_eq!(loaded.strokes[3].tool, Tool::Eraser);
     }
 }

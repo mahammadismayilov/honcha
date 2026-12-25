@@ -2227,6 +2227,7 @@ dependencies = [
 name = "opencopper-app"
 version = "0.3.7"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "directories",
  "embed-resource",
