@@ -32,6 +32,13 @@ lto = "thin"
 codegen-units = 1
 strip = true
 
+# Faster local release builds (no LTO, parallel codegen). Keep `release` for
+# shipped artifacts; use `cargo build --profile release-fast` while iterating.
+[profile.release-fast]
+inherits = "release"
+lto = false
+codegen-units = 16
+
 [[bin]]
 name = "opencopper-cli"
 path = "src/bin/opencopper_cli.rs"
