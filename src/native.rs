@@ -46,6 +46,16 @@ impl Native {
         let _ = sender;
         Self { events }
     }
+    /// Registers a callback invoked after every queued `NativeEvent` so a sleeping
+    /// UI event loop (for example while the window is hidden in the tray) wakes to
+    /// drain the event channel. Also calls `waker` once immediately to flush any
+    /// event queued during startup before the callback was installed.
+    pub fn set_waker(waker: impl Fn() + Send + Sync + 'static) {
+        #[cfg(windows)]
+        windows_impl::set_waker(waker);
+        #[cfg(not(windows))]
+        let _ = waker;
+    }
     pub fn gestures(&self, settings: &crate::model::Settings) {
         #[cfg(windows)]
         windows_impl::configure_gestures(settings);
@@ -266,6 +276,7 @@ mod windows_impl {
         core::{Interface, PCWSTR, w},
     };
     static SENDER: OnceLock<Sender<NativeEvent>> = OnceLock::new();
+    static WAKER: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
     static PREVIOUS: AtomicIsize = AtomicIsize::new(0);
     static APP_WINDOW: AtomicIsize = AtomicIsize::new(0);
     static TRAY_WINDOW: AtomicIsize = AtomicIsize::new(0);
@@ -349,10 +360,26 @@ mod windows_impl {
         Ok(())
     }
     static TAPS: OnceLock<Mutex<TapDetector>> = OnceLock::new();
-    fn output(event: NativeEvent) {
-        if let Some(sender) = SENDER.get() {
+    pub fn set_waker(waker: impl Fn() + Send + Sync + 'static) {
+        let _ = WAKER.set(Box::new(waker));
+        if let Some(wake) = WAKER.get() {
+            wake();
+        }
+    }
+    fn dispatch_event(
+        sender: Option<&Sender<NativeEvent>>,
+        waker: Option<&dyn Fn()>,
+        event: NativeEvent,
+    ) {
+        if let Some(sender) = sender {
             let _ = sender.send(event);
         }
+        if let Some(wake) = waker {
+            wake();
+        }
+    }
+    fn output(event: NativeEvent) {
+        dispatch_event(SENDER.get(), WAKER.get().map(|w| &**w as &dyn Fn()), event);
     }
     fn own(hwnd: HWND) -> bool {
         unsafe {
@@ -1784,6 +1811,28 @@ mod windows_impl {
                 DestroyWindow(hwnd).unwrap();
                 UnregisterClassW(class, Some(instance.into())).unwrap();
             }
+        }
+        #[test]
+        fn dispatch_event_sends_before_waking_loop() {
+            use std::sync::{
+                atomic::{AtomicBool, Ordering},
+                mpsc,
+            };
+            let (tx, rx) = mpsc::channel();
+            let saw_event_in_waker = AtomicBool::new(false);
+            dispatch_event(
+                Some(&tx),
+                Some(&|| {
+                    if matches!(rx.try_recv(), Ok(NativeEvent::Quit)) {
+                        saw_event_in_waker.store(true, Ordering::SeqCst);
+                    }
+                }),
+                NativeEvent::Quit,
+            );
+            assert!(
+                saw_event_in_waker.load(Ordering::SeqCst),
+                "event must be queued before the event-loop waker fires"
+            );
         }
     }
 }

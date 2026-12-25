@@ -2651,6 +2651,9 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
             NativeEvent::CaptureRequest(source) => native.capture(source),
             NativeEvent::Show => {
                 native.show();
+                if let Some(handle) = &s.app_handle {
+                    handle.open();
+                }
                 s.composer_open = true;
                 tx.focus("composer", false);
             }
@@ -2660,6 +2663,9 @@ fn poll_events(s: &mut State, _now: f64, tx: &mut Tx) -> bool {
                     native.hide();
                 } else {
                     native.show();
+                    if let Some(handle) = &s.app_handle {
+                        handle.open();
+                    }
                     s.composer_open = true;
                     tx.focus("composer", false);
                 }
@@ -6632,6 +6638,10 @@ fn main() {
             s.settings_window = Some(settings_handle.clone());
             s.sketch_window = Some(sketch_handle.clone());
             s.tuner_window = Some(tuner_handle.clone());
+            if !headless() {
+                let wake_handle = app_handle.clone();
+                Native::set_waker(move || wake_handle.wake());
+            }
             s.app_handle = Some(app_handle.clone());
             s
         })
