@@ -148,7 +148,7 @@ impl Palette {
             glass_label: hex("#c5ced6"),
             glass_caption_hover: Color::WHITE.alpha(0.12),
             glass_caption_icon: hex("#cfd6dc"),
-            glass_veil: 0.86,
+            glass_veil: 0.50,
             glass_frost: 0.48,
             glass_outline: Color::WHITE.alpha(0.08),
             glass_highlight: Color::WHITE.alpha(0.10),

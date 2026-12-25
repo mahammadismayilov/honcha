@@ -5468,11 +5468,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                             popover_mark,
                             14.0,
                             if p.is_dark {
-                                0.32
+                                0.34
                             } else {
                                 p.glass_frost.max(0.08)
                             },
-                            if p.is_dark { 0.88 } else { 0.82 },
+                            if p.is_dark { 0.54 } else { 0.82 },
                         ))
                         .child(el().w_full().px(8.0).py(8.0).child(panel))
                         .child(switch_highlight)
@@ -5494,11 +5494,11 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         popover_mark,
                         12.0,
                         if p.is_dark {
-                            0.24
+                            0.26
                         } else {
                             p.glass_frost.max(0.06)
                         },
-                        if p.is_dark { 0.90 } else { 0.78 },
+                        if p.is_dark { 0.58 } else { 0.78 },
                     ))
                     .child(
                         el().w_full()
@@ -5623,7 +5623,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                         popover_mark,
                         14.0,
                         if p.is_dark { 0.55 } else { 0.14 },
-                        if p.is_dark { 0.96 } else { 0.88 },
+                        0.88,
                     ))
                     .child(modal_body)
                     .child(modal_highlight)

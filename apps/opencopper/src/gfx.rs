@@ -22,9 +22,10 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
         GLASS_SEARCH_DARK | GLASS_COMPOSER_DARK | GLASS_POPOVER_DARK
     );
     let params = if is_dark {
-        // Dark Liquid Glass (Apple "Regular" variant): a dark, neutral tint
-        // that multiplies bright backdrops down, a strong veil scrim, real
-        // frost, and tighter refractive geometry for 30-32 pt controls.
+        // Dark Liquid Glass (Apple "Regular" variant, adaptive): neutral tint
+        // lifts dark chrome like toolbar pills while bright/coloured content
+        // behind the glass still bleeds through, frost blurs it, and the rim
+        // stays a directional top-left specular arc.
         LensParams {
             frost: data[3],
             veil: data[0],
@@ -34,8 +35,8 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
             magnification: 1.04,
             shadow: 0.34,
             rim: 0.55,
-            tint: rgb(0x181c22),
-            tint_amount: 0.82,
+            tint: rgb(0x1e232a),
+            tint_amount: 0.38,
             ..Default::default()
         }
     } else {
