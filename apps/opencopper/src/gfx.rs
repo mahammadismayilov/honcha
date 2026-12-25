@@ -49,13 +49,13 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
             frost: data[3],
             veil: data[0],
             bevel: 12.0,
-            depth: 16.0,
-            dispersion: 0.14,
-            magnification: 1.04,
+            depth: 26.0,
+            dispersion: 0.26,
+            magnification: 1.0,
             shadow: 0.34,
             rim: 0.09,
             tint: rgb(0x3a414b),
-            tint_amount: 0.22,
+            tint_amount: 0.88,
             ..Default::default()
         }
     } else {

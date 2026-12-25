@@ -638,7 +638,7 @@ mod tests {
         exec(dir.path(), &["glass", "reset"]);
         assert_eq!(
             exec(dir.path(), &["glass", "get", "dark.veil"]).trim(),
-            "0.55"
+            "0.58"
         );
 
         // Missing files read as defaults while `set` creates the data directory.

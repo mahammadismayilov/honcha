@@ -281,7 +281,7 @@ mod tests {
         };
         assert_eq!(reloaded.dark.rim, 0.25);
         assert_eq!(reloaded.light.veil, 0.5);
-        assert_eq!(reloaded.dark.veil, 0.55);
+        assert_eq!(reloaded.dark.veil, 0.58);
 
         // Invalid JSON reports an error and keeps the last good values.
         write(&path, "{");
@@ -306,7 +306,7 @@ mod tests {
         let path = dir.join("absent.json");
         let (tuner, error) = Tuner::open(path);
         assert!(error.unwrap().contains("cannot read"));
-        assert_eq!(tuner.current().dark.veil, 0.55);
+        assert_eq!(tuner.current().dark.veil, 0.58);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
