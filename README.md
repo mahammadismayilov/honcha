@@ -24,7 +24,7 @@
 ## Why OpenCopper
 
 - **Capture from anywhere.** `Ctrl+Shift+Space` or double-tap Left Shift captures selected text from another app without stealing focus. Windows UI Automation is tried first, with a clipboard fallback that restores your original clipboard.
-- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, and a built-in sketch pad. Drag notes to reorder them within a section or move them into another section. Right-click a note to complete, expand, edit, merge, move, or delete it.
+- **Keep context together.** Markdown notes, grouped sections, source titles, attachments, and a built-in sketch pad. Drag notes to reorder them within a section or move them into another section. Right-click a note to complete, expand, edit, merge, move, or delete it. Paste images or drop files into the composer to attach them, with thumbnails for pictures, and drag a saved attachment out of the window to reuse the file elsewhere.
 - **Reuse and send.** Multi-select notes, copy them as Markdown, merge a selection, then send to the previous app with `Ctrl+Enter` when you are ready to paste it.
 - **Find and switch fast.** `Ctrl+F` searches notes, sources, and attachment names. `Ctrl+K` opens a section switcher; saving `# Name` alone creates that section. Remap global shortcuts and double-tap timing in Settings.
 - **Yours on disk.** No account, cloud sync, telemetry, or background clipboard history. Notes and attachments live in normal files under `%LOCALAPPDATA%\OpenCopper\OpenCopper\data`, with JSON backup and restore that includes attachments.

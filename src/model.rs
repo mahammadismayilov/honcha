@@ -324,6 +324,29 @@ impl Data {
             .join("\n")
     }
 }
+/// Lowercase-safe file extension for a stored attachment id: the source
+/// extension when it is short ASCII alphanumeric, else "bin".
+fn safe_extension(source: &Path) -> String {
+    source
+        .extension()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+        .to_string()
+}
+/// Display name for an attachment: file name component only, else "Attachment".
+fn display_name(source: &Path) -> String {
+    let name = source
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    if name.trim().is_empty() {
+        "Attachment".into()
+    } else {
+        name
+    }
+}
 fn validate_attachment_id(id: &str) -> Result<()> {
     let (uuid, ext) = id.rsplit_once('.').context("Invalid attachment filename")?;
     Uuid::parse_str(uuid).context("Invalid attachment id")?;
@@ -485,24 +508,32 @@ impl Store {
             file.is_file() && size <= 50 * 1024 * 1024,
             "Files must be smaller than 50 MB"
         );
-        let ext = file
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| {
-                !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_alphanumeric())
-            })
-            .unwrap_or("bin");
-        let id = format!("{}.{}", Uuid::new_v4(), ext);
+        let id = format!("{}.{}", Uuid::new_v4(), safe_extension(file));
         fs::create_dir_all(self.directory.join("attachments"))?;
         fs::copy(file, self.attachment_path(&id)?)?;
         Ok(Attachment {
             id,
-            name: file
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into(),
+            name: display_name(file),
             size,
+        })
+    }
+    /// Copy bytes into the attachments folder with a safe, unique id.
+    /// `name` is the display filename (clipboard images: "Pasted image.png").
+    /// Rejects empty payloads and payloads over 50 MB.
+    pub fn attach_bytes(&self, name: &str, bytes: &[u8]) -> Result<Attachment> {
+        ensure!(!bytes.is_empty(), "File is empty");
+        ensure!(
+            bytes.len() as u64 <= 50 * 1024 * 1024,
+            "Files must be smaller than 50 MB"
+        );
+        let source = Path::new(name);
+        let id = format!("{}.{}", Uuid::new_v4(), safe_extension(source));
+        fs::create_dir_all(self.directory.join("attachments"))?;
+        fs::write(self.attachment_path(&id)?, bytes)?;
+        Ok(Attachment {
+            id,
+            name: display_name(source),
+            size: bytes.len() as u64,
         })
     }
     pub fn export(&self, file: &Path) -> Result<()> {
@@ -726,6 +757,58 @@ mod tests {
         fs::write(&backup, "{}").unwrap();
         assert!(restored.import(&backup).is_err());
         assert_eq!(restored.data.notes.len(), 1);
+    }
+    #[test]
+    fn attach_bytes_saves_png_and_reports_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let bytes = [0x89, b'P', b'N', b'G', 1, 2, 3];
+        let a = s.attach_bytes("Pasted image.png", &bytes).unwrap();
+        assert_eq!(a.name, "Pasted image.png");
+        assert_eq!(a.size, bytes.len() as u64);
+        assert!(a.id.ends_with(".png"));
+        let path = s.attachment_path(&a.id).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+    #[test]
+    fn attach_bytes_rejects_empty_and_oversize() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        assert_eq!(
+            s.attach_bytes("x.png", &[]).unwrap_err().to_string(),
+            "File is empty"
+        );
+        let big = vec![0u8; 50 * 1024 * 1024 + 1];
+        assert_eq!(
+            s.attach_bytes("x.png", &big).unwrap_err().to_string(),
+            "Files must be smaller than 50 MB"
+        );
+    }
+    #[test]
+    fn attach_bytes_strips_display_name_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(dir.path().into()).unwrap();
+        let a = s.attach_bytes("some/dir/Shot.PNG", b"data").unwrap();
+        assert_eq!(a.name, "Shot.PNG");
+        assert!(a.id.ends_with(".PNG") || a.id.ends_with(".png"));
+        let b = s.attach_bytes("", b"data").unwrap();
+        assert_eq!(b.name, "Attachment");
+        assert!(b.id.ends_with(".bin"));
+    }
+    #[test]
+    fn backup_roundtrip_keeps_attach_bytes_attachment() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(dir.path().join("data")).unwrap();
+        let a = s.attach_bytes("Pasted image.png", b"png-bytes").unwrap();
+        s.add("With image".into(), "".into(), vec![a]).unwrap();
+        let backup = dir.path().join("backup.json");
+        s.export(&backup).unwrap();
+        let mut restored = Store::open(dir.path().join("restored")).unwrap();
+        restored.import(&backup).unwrap();
+        let path = restored
+            .attachment_path(&restored.data.notes[0].attachments[0].id)
+            .unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"png-bytes");
     }
     #[test]
     fn corrupt_notes_are_never_overwritten_and_paths_cannot_escape() {

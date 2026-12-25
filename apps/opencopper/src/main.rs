@@ -31,11 +31,11 @@ use opencopper::{
 use rune::raw_window_handle::RawWindowHandle;
 use rune::tok::{self, type_};
 use rune::{
-    App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, Easing, El,
+    App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, DragItem, Easing, El,
     FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog, Mods,
-    Phase, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec, Shadow,
-    Shape, SharedWindowSpec, TextEdit, Titlebar, Transition, Tx, Waker, WindowHandle,
-    WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
+    Phase, Pixels, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec,
+    Shadow, Shape, SharedWindowSpec, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
+    WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{Markdown, MarkdownStyle};
 
@@ -411,6 +411,16 @@ struct State {
     note_rects: HashMap<Uuid, [f32; 4]>,
     section_rects: HashMap<Uuid, [f32; 4]>,
     note_drag: Option<NoteDrag>,
+    drop_hover: bool,
+    attachment_previews: std::cell::RefCell<HashMap<String, Option<AttachmentPreview>>>,
+}
+
+/// Decoded image attachment cached for thumbnail rendering.
+#[derive(Clone)]
+struct AttachmentPreview {
+    pixels: Pixels,
+    width: u32,
+    height: u32,
 }
 
 /// One in-progress note-card drag (primary button only).
@@ -559,11 +569,92 @@ fn init() -> State {
         note_rects: HashMap::new(),
         section_rects: HashMap::new(),
         note_drag: None,
+        drop_hover: false,
+        attachment_previews: std::cell::RefCell::new(HashMap::new()),
     }
 }
 
 fn setup_cache(s: &mut State, waker: Waker) {
     s.cache = Some(ImageCache::new(waker));
+}
+
+const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"];
+
+/// Thumbnail preview for an attachment, memoized by attachment id. Only
+/// image-extension attachments are decoded; any failure caches as None so
+/// the caller renders the filename chip fallback.
+fn preview_for_attachment(s: &State, attachment: &Attachment) -> Option<AttachmentPreview> {
+    let ext = attachment
+        .id
+        .rsplit_once('.')
+        .map(|(_, e)| e.to_ascii_lowercase())
+        .unwrap_or_default();
+    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+        return None;
+    }
+    let cache = s.cache.as_ref()?;
+    attachment_preview(&s.store, cache, &s.attachment_previews, &attachment.id)
+}
+
+fn attachment_preview(
+    store: &Store,
+    cache: &ImageCache,
+    memo: &std::cell::RefCell<HashMap<String, Option<AttachmentPreview>>>,
+    id: &str,
+) -> Option<AttachmentPreview> {
+    if let Some(cached) = memo.borrow().get(id) {
+        return cached.clone();
+    }
+    let preview = decode_attachment_preview(store, cache, id);
+    memo.borrow_mut().insert(id.to_string(), preview.clone());
+    preview
+}
+
+fn decode_attachment_preview(
+    store: &Store,
+    cache: &ImageCache,
+    id: &str,
+) -> Option<AttachmentPreview> {
+    let path = store.attachment_path(id).ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.is_empty() || bytes.len() as u64 > 50 * 1024 * 1024 {
+        return None;
+    }
+    let probe = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let (width, height) = probe.into_dimensions().ok()?;
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 64_000_000 {
+        return None;
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format()
+        .ok()?;
+    let decoded = reader.decode().ok()?;
+    let rgba = decoded.to_rgba8();
+    let pixels = Pixels::new();
+    cache.rgba_into(&pixels, width, height, rgba.into_raw());
+    Some(AttachmentPreview {
+        pixels,
+        width,
+        height,
+    })
+}
+
+/// Thumbnail element for a decoded image, capped at 180x120pt with the
+/// image letterboxed inside (Fit), at least 44pt wide so it stays tappable.
+fn attachment_thumb(preview: &AttachmentPreview) -> El {
+    let w = preview.width.max(1) as f32;
+    let h = preview.height.max(1) as f32;
+    let scale = (180.0 / w).min(120.0 / h);
+    let tw = (w * scale).clamp(44.0, 180.0);
+    let th = (h * scale).clamp(44.0, 120.0);
+    el().size(tw, th)
+        .radius(8.0)
+        .clip_rounded(8.0)
+        .fill(Color::WHITE)
+        .border(0.5, c(LINE))
+        .pixels_fit(&preview.pixels, SurfaceFit::Fit)
 }
 
 impl State {
@@ -831,6 +922,48 @@ impl State {
             Ok(None) => {}
             Err(e) => s.status = format!("File dialog unavailable: {e}"),
         });
+    }
+
+    /// Attach dropped/pasted file paths to the draft. Returns how many were
+    /// attached; the first error (if any) becomes the status.
+    fn attach_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut count = 0;
+        let mut first_error: Option<String> = None;
+        for path in paths {
+            match self.store.attach(path) {
+                Ok(attachment) => {
+                    self.pending.push(attachment);
+                    count += 1;
+                }
+                Err(e) => {
+                    if first_error.is_none() {
+                        first_error = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        if count > 0 {
+            self.composer_open = true;
+        }
+        if let Some(error) = first_error {
+            self.status = error;
+        } else if count == 1 {
+            self.status = "Attached 1 file.".into();
+        } else if count > 1 {
+            self.status = format!("Attached {count} files.");
+        }
+        count
+    }
+
+    fn attach_image_bytes(&mut self, name: &str, png: &[u8]) -> Result<Attachment, String> {
+        let attachment = self
+            .store
+            .attach_bytes(name, png)
+            .map_err(|e| e.to_string())?;
+        self.pending.push(attachment.clone());
+        self.composer_open = true;
+        self.status = "Image attached.".into();
+        Ok(attachment)
     }
 
     fn persist_sketch(&self) {
@@ -1633,15 +1766,25 @@ fn text_button(key: &'static str, label: &'static str, fg: &str) -> El {
 // Notes
 // ---------------------------------------------------------------------------
 
-fn note_card(
-    note: &Note,
+/// View-side flags for one note card (selection, drag state, thumbnails).
+struct NoteCardView<'a> {
     selected: bool,
     collapsed: bool,
     animations: bool,
     entered: bool,
     dragging: bool,
     drop_highlight: bool,
-) -> El {
+    previews: &'a [Option<AttachmentPreview>],
+}
+
+fn note_card(note: &Note, view: &NoteCardView) -> El {
+    let selected = view.selected;
+    let collapsed = view.collapsed;
+    let animations = view.animations;
+    let entered = view.entered;
+    let dragging = view.dragging;
+    let drop_highlight = view.drop_highlight;
+    let attachment_previews = view.previews;
     let id = note.id;
     let done = note.done;
     let check = el()
@@ -1692,29 +1835,69 @@ fn note_card(
         .min_w(0.0)
         .gap(6.0)
         .child(body_text);
-    for attachment in &note.attachments {
+    for (attachment, preview) in note.attachments.iter().zip(attachment_previews.iter()) {
         let attachment_id = attachment.id.clone();
-        body = body.child(
-            el().key(format!("file/{}", attachment.id))
+        let open = {
+            let attachment_id = attachment_id.clone();
+            move |s: &mut State, tx: &mut Tx| {
+                if let Ok(path) = s.store.attachment_path(&attachment_id)
+                    && let Err(e) = tx.open_path(path)
+                {
+                    s.status = e.to_string();
+                }
+            }
+        };
+        let drag_id = attachment_id.clone();
+        let chip = match preview {
+            Some(preview) => el()
+                .key(format!("file/{}", attachment.id))
+                .role("button")
+                .label("Open attachment")
+                .radius(8.0)
+                .hover_fill(c("#ffffff").alpha(0.5))
+                .drag_out(move |s: &State| {
+                    s.store
+                        .attachment_path(&drag_id)
+                        .ok()
+                        .filter(|p| p.is_file())
+                        .map(|p| DragItem::new().file(&p))
+                })
+                .on_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
+                    s.status = "Attachment drag-out ended.".into();
+                })
+                .on_press(open)
+                .child(
+                    col()
+                        .gap(4.0)
+                        .child(attachment_thumb(preview))
+                        .child(text(attachment.name.clone()).font(small()).color(c(MUTED))),
+                ),
+            None => el()
+                .key(format!("file/{}", attachment.id))
                 .role("button")
                 .label("Open attachment")
                 .radius(6.0)
                 .px(8.0)
                 .py(4.0)
                 .hover_fill(c("#dce1e5"))
-                .on_press(move |s: &mut State, tx: &mut Tx| {
-                    if let Ok(path) = s.store.attachment_path(&attachment_id)
-                        && let Err(e) = tx.open_path(path)
-                    {
-                        s.status = e.to_string();
-                    }
+                .drag_out(move |s: &State| {
+                    s.store
+                        .attachment_path(&drag_id)
+                        .ok()
+                        .filter(|p| p.is_file())
+                        .map(|p| DragItem::new().file(&p))
                 })
+                .on_drag_end(|s: &mut State, _outcome, _tx: &mut Tx| {
+                    s.status = "Attachment drag-out ended.".into();
+                })
+                .on_press(open)
                 .child(
                     text(format!("↗ {}", attachment.name))
                         .font(type_::LABEL)
                         .color(c(ACCENT)),
                 ),
-        );
+        };
+        body = body.child(chip);
     }
     let mut card = el()
         .key(format!("note/{id}"))
@@ -3143,14 +3326,22 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     }
                     None => false,
                 });
+                let previews: Vec<Option<AttachmentPreview>> = note
+                    .attachments
+                    .iter()
+                    .map(|a| preview_for_attachment(s, a))
+                    .collect();
                 notes = notes.child(note_card(
                     note,
-                    s.selected.contains(&note.id),
-                    s.collapsed.contains(&note.id),
-                    s.animations,
-                    s.entered.contains(&note.id),
-                    dragging,
-                    drop_highlight,
+                    &NoteCardView {
+                        selected: s.selected.contains(&note.id),
+                        collapsed: s.collapsed.contains(&note.id),
+                        animations: s.animations,
+                        entered: s.entered.contains(&note.id),
+                        dragging,
+                        drop_highlight,
+                        previews: &previews,
+                    },
                 ));
             }
         }
@@ -3202,6 +3393,24 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 if focused {
                     s.composer_open = true;
                 }
+            })
+            // Image/file paste attaches to the draft; text-only paste falls
+            // through to the editor. An image pasted with caption text still
+            // lets the text in (returns false) while attaching the image.
+            .on_input_paste(|s: &mut State, content, _tx| {
+                if let Some(image) = content.image() {
+                    let has_text = !content.text().is_empty();
+                    if let Err(e) = s.attach_image_bytes("Pasted image.png", image.png()) {
+                        s.status = e;
+                    }
+                    return !has_text;
+                }
+                if content.text().is_empty() && !content.files().is_empty() {
+                    let files = content.files().to_vec();
+                    s.attach_paths(&files);
+                    return true;
+                }
+                false
             }),
         1,
         8,
@@ -3222,12 +3431,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             ),
         );
     }
+    if s.drop_hover && !s.drawing_open {
+        composer_col = composer_col.child(text("Drop to attach").font(small()).color(c(ACCENT)));
+    }
     for attachment in &s.pending {
-        composer_col = composer_col.child(
-            text(format!("↗ {}", attachment.name))
-                .font(small())
-                .color(c(ACCENT)),
-        );
+        let preview = preview_for_attachment(s, attachment);
+        let row_el = match &preview {
+            Some(preview) => el().key(format!("pending/{}", attachment.id)).child(
+                col()
+                    .gap(4.0)
+                    .child(attachment_thumb(preview))
+                    .child(text(attachment.name.clone()).font(small()).color(c(MUTED))),
+            ),
+            None => el().key(format!("pending/{}", attachment.id)).child(
+                text(format!("↗ {}", attachment.name))
+                    .font(small())
+                    .color(c(ACCENT)),
+            ),
+        };
+        composer_col = composer_col.child(row_el);
     }
     // Always-mounted wrapper: height/opacity animate between states
     // (GPUI Motion: 180ms ease-out, continuous retarget, clipped).
@@ -3281,6 +3503,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
             // smooth 8 stays concentric-safe (no arc interference).
             .radius(WINDOW_RADIUS)
             .clip_rounded(WINDOW_RADIUS)
+            .border(
+                2.0,
+                if s.drop_hover && !s.drawing_open {
+                    c(ACCENT)
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .child(glass_fill(gfx::GLASS_COMPOSER, WINDOW_RADIUS, 0.06, 0.28))
             .child(el().w_full().px(10.0).py(10.0).child(composer_col)),
     );
@@ -3294,6 +3524,25 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .clip_rounded(outer)
         .border(0.5, c(WINDOW_BORDER))
         .fill(c(BG))
+        // Paste with no field focused: images/files attach to the draft,
+        // text-only pastes keep the existing no-field behavior (ignored).
+        .on_paste_content(|s: &mut State, content, _tx: &mut Tx| {
+            if let Some(image) = content.image() {
+                if let Err(e) = s.attach_image_bytes("Pasted image.png", image.png()) {
+                    s.status = e;
+                }
+            } else if !content.files().is_empty() {
+                let files = content.files().to_vec();
+                s.attach_paths(&files);
+            }
+        })
+        .accepts_files(|path| path.is_file())
+        .on_drop_files(|s: &mut State, files, _tx: &mut Tx| {
+            s.attach_paths(files);
+        })
+        .on_drop_hover(|s: &mut State, over: bool, _tx: &mut Tx| {
+            s.drop_hover = over;
+        })
         .child(notes_viewport);
     root = root.child(header.pin(Some(0.0), Some(0.0), Some(0.0), None));
     if s.section_open {
@@ -3619,6 +3868,8 @@ mod tests {
             note_rects: HashMap::new(),
             section_rects: HashMap::new(),
             note_drag: None,
+            drop_hover: false,
+            attachment_previews: std::cell::RefCell::new(HashMap::new()),
         }
     }
 
@@ -3867,6 +4118,24 @@ mod tests {
             size > 50 * 1024 * 1024,
             "expected a >50MB asset, got {size} bytes"
         );
+    }
+
+    #[test]
+    fn attachment_preview_decodes_png_and_memoizes() {
+        let mut s = test_state();
+        s.cache = Some(ImageCache::new(std::sync::Arc::new(|| {})));
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(4, 3, image::Rgba([200, 30, 30, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let attachment = s.store.attach_bytes("pixel.png", &png).unwrap();
+        let preview = preview_for_attachment(&s, &attachment).expect("png preview");
+        assert_eq!((preview.width, preview.height), (4, 3));
+        let again = preview_for_attachment(&s, &attachment).expect("memoized preview");
+        assert_eq!((again.width, again.height), (4, 3));
+        assert_eq!(s.attachment_previews.borrow().len(), 1);
+        let broken = s.store.attach_bytes("bad.png", b"not a png").unwrap();
+        assert!(preview_for_attachment(&s, &broken).is_none());
     }
 
     #[test]
