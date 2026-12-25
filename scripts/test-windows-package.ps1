@@ -1,12 +1,12 @@
-param([string]$Archive = 'dist\OpenCopper-windows-x64.zip')
+param([string]$Archive = 'dist\Honcha-windows-x64.zip')
 $ErrorActionPreference = 'Stop'
-$sandbox = Join-Path $env:TEMP ('opencopper-package-check-' + [guid]::NewGuid())
-$oldDataDir = $env:OPENCOPPER_DATA_DIR
+$sandbox = Join-Path $env:TEMP ('honcha-package-check-' + [guid]::NewGuid())
+$oldDataDir = $env:HONCHA_DATA_DIR
 try {
     Expand-Archive -LiteralPath $Archive -DestinationPath $sandbox
-    $app = Get-ChildItem $sandbox -Recurse -Filter OpenCopper.exe | Select-Object -First 1
-    if (-not $app) { throw 'The package is missing OpenCopper.exe.' }
-    $env:OPENCOPPER_DATA_DIR = Join-Path $sandbox 'disposable-notes'
+    $app = Get-ChildItem $sandbox -Recurse -Filter Honcha.exe | Select-Object -First 1
+    if (-not $app) { throw 'The package is missing Honcha.exe.' }
+    $env:HONCHA_DATA_DIR = Join-Path $sandbox 'disposable-notes'
     $snap = Join-Path $sandbox 'first-render.png'
     # Headless first-render check: Rune's tooling renders the real UI to PNG
     # with no display server, from the extracted package alone.
@@ -19,7 +19,7 @@ try {
     }
     Write-Host 'PASS: extracted package renders its native UI headlessly.'
 } finally {
-    $env:OPENCOPPER_DATA_DIR = $oldDataDir
+    $env:HONCHA_DATA_DIR = $oldDataDir
     # Best-effort cleanup: the just-exited app exe can stay locked briefly
     # (antivirus scan / lazy close), and leftover temp must not fail the check.
     for ($i = 0; $i -lt 10 -and (Test-Path $sandbox); $i++) {

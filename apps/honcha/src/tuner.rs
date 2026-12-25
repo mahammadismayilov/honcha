@@ -1,10 +1,10 @@
 //! Dev-only live reload of Liquid Glass tuning values.
 //!
-//! Enabled by `--glass-tuner[=PATH]` or `OPENCOPPER_GLASS_TUNING=PATH`.
+//! Enabled by `--glass-tuner[=PATH]` or `HONCHA_GLASS_TUNING=PATH`.
 //! The file is re-read while the app runs; valid edits publish a new tuning
 //! state to the palette and lens compositor without a restart.
 
-use opencopper::glass_tuning::{GlassTuning, default_json_text, tuning_path};
+use honcha::glass_tuning::{GlassTuning, default_json_text, tuning_path};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -28,7 +28,7 @@ pub fn publish(value: Option<Arc<GlassTuning>>) {
 
 /// Path requested through the environment or command line.
 pub fn requested_path(data_dir: &Path) -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("OPENCOPPER_GLASS_TUNING")
+    if let Some(value) = std::env::var_os("HONCHA_GLASS_TUNING")
         && !value.is_empty()
     {
         if value == "1" {
@@ -246,7 +246,7 @@ mod tests {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "opencopper-tuner-test-{}-{tag}-{n}",
+            "honcha-tuner-test-{}-{tag}-{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&dir);

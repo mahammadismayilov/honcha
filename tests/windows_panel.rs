@@ -6,17 +6,15 @@ fn main() {
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("--fixture") {
         fixture::source(&std::env::args().nth(2).unwrap());
-    } else if std::env::var_os("OPENCOPPER_INTERACTIVE_TESTS").is_none() {
-        println!(
-            "SKIP: set OPENCOPPER_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run."
-        );
+    } else if std::env::var_os("HONCHA_INTERACTIVE_TESTS").is_none() {
+        println!("SKIP: set HONCHA_INTERACTIVE_TESTS=1 on an interactive Windows desktop to run.");
     } else {
         fixture::check();
     }
 }
 #[cfg(windows)]
 mod fixture {
-    use opencopper::native::{Native, NativeEvent, WindowAction};
+    use honcha::native::{Native, NativeEvent, WindowAction};
     use std::{
         process::{Command, Stdio},
         time::{Duration, Instant},
@@ -67,7 +65,7 @@ mod fixture {
             let source = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
-                w!("OpenCopper external focus fixture"),
+                w!("Honcha external focus fixture"),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 60,
                 60,
@@ -82,7 +80,7 @@ mod fixture {
             let decoy = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
-                w!("OpenCopper unrelated focus fixture"),
+                w!("Honcha unrelated focus fixture"),
                 WS_OVERLAPPEDWINDOW | WS_VISIBLE,
                 500,
                 60,
@@ -168,14 +166,14 @@ mod fixture {
             let source = HWND(handles[0] as *mut _);
             let decoy = HWND(handles[1] as *mut _);
             RegisterClassW(&WNDCLASSW {
-                lpszClassName: w!("OpenCopperPanelCheck"),
+                lpszClassName: w!("HonchaPanelCheck"),
                 lpfnWndProc: Some(procedure),
                 ..Default::default()
             });
             let panel = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
-                w!("OpenCopperPanelCheck"),
-                w!("OpenCopper panel check"),
+                w!("HonchaPanelCheck"),
+                w!("Honcha panel check"),
                 WS_OVERLAPPEDWINDOW,
                 200,
                 300,
@@ -200,7 +198,7 @@ mod fixture {
             let settings = CreateWindowExW(
                 WINDOW_EX_STYLE(0),
                 w!("STATIC"),
-                w!("OpenCopper owned settings fixture"),
+                w!("Honcha owned settings fixture"),
                 WS_OVERLAPPEDWINDOW,
                 0,
                 0,
@@ -226,7 +224,7 @@ mod fixture {
             assert_eq!(GetForegroundWindow(), source);
             println!("PASS: capture chord queues the original source without activating the panel");
             let external_gestures =
-                std::env::var("OPENCOPPER_PANEL_EXTERNAL_GESTURES").as_deref() == Ok("1");
+                std::env::var("HONCHA_PANEL_EXTERNAL_GESTURES").as_deref() == Ok("1");
             if external_gestures {
                 println!("INPUT: left Shift");
                 event(&native, false, source);

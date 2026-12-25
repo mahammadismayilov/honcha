@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 pub const TUNING_FILE_NAME: &str = "glass-tuning.json";
 
 const README_KEY: &str = "_readme";
-const README_TEXT: &str = "Edit values and save: OpenCopper launched with --glass-tuner reloads live. Missing keys use defaults. Keys that start with _ are ignored. CLI: opencopper-cli glass set <key> <value>.";
+const README_TEXT: &str = "Edit values and save: Honcha launched with --glass-tuner reloads live. Missing keys use defaults. Keys that start with _ are ignored. CLI: honcha-cli glass set <key> <value>.";
 
 /// A file path inside `data_dir` for the live glass tuning file.
 pub fn tuning_path(data_dir: &Path) -> PathBuf {

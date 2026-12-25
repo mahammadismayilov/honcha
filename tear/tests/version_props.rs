@@ -1,8 +1,8 @@
-//! Property tests for opencopper::version (tear-pbt, runs under `cargo test`).
+//! Property tests for honcha::version (tear-pbt, runs under `cargo test`).
 //!
 //! Run from the repo root:  cargo test --manifest-path tear/Cargo.toml
 
-use opencopper::version::{is_newer_version, parse_version};
+use honcha::version::{is_newer_version, parse_version};
 use tear_pbt::prelude::*;
 
 /// Version-ish strings: numeric dotted parts with optional "v" prefix or

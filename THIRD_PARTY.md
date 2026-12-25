@@ -1,6 +1,6 @@
 # Third-party software
 
-OpenCopper's UI and native integration are an independent Rust implementation. No proprietary Copper code, videos, logos, or assets are included in the app.
+Honcha's UI and native integration are an independent Rust implementation. No proprietary Copper code, videos, logos, or assets are included in the app.
 
 Core dependencies:
 

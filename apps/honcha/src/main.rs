@@ -1,6 +1,6 @@
-//! OpenCopper desktop app (Rune UI).
+//! Honcha desktop app (Rune UI).
 //!
-//! - Notes/search/composer over the framework-free `opencopper` lib
+//! - Notes/search/composer over the framework-free `honcha` lib
 //!   (model + Win32 native layer in the workspace-root crate).
 //! - Composer: multiline TextEdit (auto_grow 1-8, Ctrl+Enter submits),
 //!   File/Sketch/Save toolbar with animated reveal.
@@ -17,13 +17,13 @@
 //!   under that chrome so the lens has something to bend. Window buttons stay
 //!   plain.
 //!
-//! Data dir: $OPENCOPPER_DATA_DIR if set, else the per-user local data dir
+//! Data dir: $HONCHA_DATA_DIR if set, else the per-user local data dir
 //! via `directories::ProjectDirs` (same location the GPUI app used).
 
 #![forbid(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-use opencopper::{
+use honcha::{
     glass_tuning::{GlassTuning, LensTuning, SurfaceModes, SurfaceTuning, hex_rgb_bytes, rgb_hex},
     model::{
         Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store,
@@ -282,7 +282,7 @@ fn window_action(action: WindowAction) {
     if hwnd != 0
         && let Err(error) = Native::window_action(hwnd, action)
     {
-        eprintln!("opencopper: window action {action:?} failed: {error:#}");
+        eprintln!("honcha: window action {action:?} failed: {error:#}");
     }
 }
 
@@ -979,12 +979,12 @@ struct DropTarget {
 }
 
 const RELEASES_LATEST_URL: &str =
-    "https://api.github.com/repos/mahammadismayilov/opencopper/releases/latest";
+    "https://api.github.com/repos/mahammadismayilov/honcha/releases/latest";
 
 /// Returns Some((version, setup_asset_url)) when a newer release exists.
 fn check_latest_release() -> Result<Option<(String, String)>, String> {
     let mut resp = ureq::get(RELEASES_LATEST_URL)
-        .header("User-Agent", "OpenCopper-Updater")
+        .header("User-Agent", "Honcha-Updater")
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| e.to_string())?;
@@ -1007,7 +1007,7 @@ fn check_latest_release() -> Result<Option<(String, String)>, String> {
             assets.iter().find(|a| {
                 a["name"]
                     .as_str()
-                    .map(|n| n.starts_with("OpenCopper-Setup-") && n.ends_with(".exe"))
+                    .map(|n| n.starts_with("Honcha-Setup-") && n.ends_with(".exe"))
                     .unwrap_or(false)
             })
         })
@@ -1018,12 +1018,12 @@ fn check_latest_release() -> Result<Option<(String, String)>, String> {
 
 fn download_setup(url: &str, version: &str) -> Result<PathBuf, String> {
     let mut resp = ureq::get(url)
-        .header("User-Agent", "OpenCopper-Updater")
+        .header("User-Agent", "Honcha-Updater")
         .call()
         .map_err(|e| e.to_string())?;
     // read_to_vec() caps at a few MB by default; stream to disk instead so the
     // ~80MB setup asset is not limited (or held in memory).
-    let dest = std::env::temp_dir().join(format!("OpenCopper-Setup-{version}.exe"));
+    let dest = std::env::temp_dir().join(format!("Honcha-Setup-{version}.exe"));
     let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
     let mut reader = resp.body_mut().as_reader();
     std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
@@ -1055,7 +1055,7 @@ fn edit_with_caret_end(text: String) -> TextEdit {
 }
 
 fn init() -> State {
-    let store = Store::open(data_dir()).expect("opencopper: open store");
+    let store = Store::open(data_dir()).expect("honcha: open store");
     let status = String::new();
     // Untouched by the framework: hotkey/tray/gesture thread from native.rs.
     // Skipped headlessly so `--snap` runs never register hotkeys or a tray icon.
@@ -1402,7 +1402,7 @@ impl State {
         self.status = msg;
     }
 
-    /// Reload external `notes.json` updates (for example from `opencopper-cli`
+    /// Reload external `notes.json` updates (for example from `honcha-cli`
     /// or its local MCP server) and reconcile UI state without disrupting an
     /// active drag gesture.
     fn reload_if_changed(&mut self) -> bool {
@@ -1443,7 +1443,7 @@ impl State {
     }
 
     /// Launch the Win32 frozen-screen region snip overlay on a worker thread,
-    /// silently hiding OpenCopper (and any detached sketch/settings windows)
+    /// silently hiding Honcha (and any detached sketch/settings windows)
     /// without triggering focus-return to another app, then restore windows
     /// and load the snipped PNG onto the Sketch canvas background.
     fn trigger_screen_snip(&mut self) {
@@ -1486,14 +1486,14 @@ impl State {
             }
         }
         let sketch_win_worker = sketch_win.clone();
-        let spawned = rune::task::spawn("opencopper-snip", move || {
+        let spawned = rune::task::spawn("honcha-snip", move || {
             let mut guard = SnipGuard {
                 restored: false,
                 had_native,
                 was_sketch_window,
                 sketch_win: sketch_win_worker,
             };
-            // Let the hide transition finish so OpenCopper is not in the capture.
+            // Let the hide transition finish so Honcha is not in the capture.
             std::thread::sleep(Duration::from_millis(140));
             let outcome: Result<Option<Vec<u8>>, String> = match Native::snip_region() {
                 Ok(Some(snip)) => encode_snip_png(&snip).map(Some).map_err(|e| e.to_string()),
@@ -1879,7 +1879,7 @@ impl State {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
                 .as_nanos();
-            let file = std::env::temp_dir().join(format!("opencopper-sketch-{nanos}.png"));
+            let file = std::env::temp_dir().join(format!("honcha-sketch-{nanos}.png"));
             std::fs::write(&file, self.sketch.png()?)?;
             let mut attachment = self.store.attach(&file)?;
             attachment.name = "Sketch.png".into();
@@ -1960,7 +1960,7 @@ impl State {
             return;
         };
         self.update = UpdateState::Checking;
-        let _ = rune::task::spawn("opencopper-update-check", move || {
+        let _ = rune::task::spawn("honcha-update-check", move || {
             let result = check_latest_release();
             handle.update(move |s: &mut State, _tx: &mut Tx| {
                 s.update = match result {
@@ -1981,7 +1981,7 @@ impl State {
             return;
         };
         self.update = UpdateState::Downloading;
-        let _ = rune::task::spawn("opencopper-update-download", move || {
+        let _ = rune::task::spawn("honcha-update-download", move || {
             let result = download_setup(&url, &version);
             handle.update(move |s: &mut State, tx: &mut Tx| match result {
                 Ok(path) => {
@@ -2796,7 +2796,7 @@ fn open_header_menu(s: &mut State, press: PointerPress, tx: &mut Tx) {
         .separator()
         .item(PopupItem::new("pin", "Always on Top").checked(pin))
         .item(PopupItem::new("hide", "Hide Window"))
-        .item(PopupItem::new("quit", "Quit OpenCopper"));
+        .item(PopupItem::new("quit", "Quit Honcha"));
     tx.popup_menu(
         menu,
         press,
@@ -4979,7 +4979,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(theme_seg_button("theme-dark", "Dark", ThemeChoice::Dark)),
         );
 
-    let mcp_config = r#"{ "command": "opencopper-cli", "args": ["mcp"] }"#;
+    let mcp_config = r#"{ "command": "honcha-cli", "args": ["mcp"] }"#;
     let mcp_row = glass_row()
         .key("mcp-row")
         .gap(12.0)
@@ -4991,7 +4991,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .gap(3.0)
                 .child(text("Stdio MCP server").font(type_::BODY).color(p.ink))
                 .child(
-                    text("opencopper-cli mcp")
+                    text("honcha-cli mcp")
                         .font(tok::TextStyle::new(11.0, 400.0))
                         .color(p.glass_muted),
                 ),
@@ -5027,7 +5027,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     &p,
                     "autostart",
                     "Start with Windows",
-                    "Open OpenCopper when you sign in.",
+                    "Open Honcha when you sign in.",
                     settings.start_with_windows,
                     |s: &mut State, _tx| s.toggle_autostart(),
                 ),
@@ -5107,8 +5107,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .hover_fill(p.settings_btn_hover)
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
-                                    title: "Export OpenCopper backup".into(),
-                                    file_name: Some("OpenCopper-backup.json".into()),
+                                    title: "Export Honcha backup".into(),
+                                    file_name: Some("Honcha-backup.json".into()),
                                     ..Default::default()
                                 };
                                 tx.save_file(options, |s: &mut State, result, _tx| {
@@ -5136,8 +5136,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                             .hover_fill(p.settings_btn_hover)
                             .on_press(|_s: &mut State, tx: &mut Tx| {
                                 let options = FileDialogOptions {
-                                    title: "Restore OpenCopper backup".into(),
-                                    filters: vec![("OpenCopper backup".into(), vec!["json".into()])],
+                                    title: "Restore Honcha backup".into(),
+                                    filters: vec![("Honcha backup".into(), vec!["json".into()])],
                                     ..Default::default()
                                 };
                                 tx.open_files(options, |s: &mut State, result, _tx| match result {
@@ -5145,7 +5145,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                                         if let Some(path) = paths.first() {
                                             let path = path.clone();
                                             if confirm_dialog(
-                                                "Restore OpenCopper backup?",
+                                                "Restore Honcha backup?",
                                                 "Replace your current notes? Your previous notes file will remain as notes.json.bak. Export a full backup first to preserve attachments separately.",
                                                 "Restore",
                                             ) {
@@ -6401,9 +6401,9 @@ fn main() {
             .read(true)
             .write(true)
             .open(directory.join("instance.lock"))
-            .expect("opencopper: instance lock file");
+            .expect("honcha: instance lock file");
         if fs2::FileExt::try_lock_exclusive(&lock).is_err() {
-            MessageDialog::error("OpenCopper is already running")
+            MessageDialog::error("Honcha is already running")
                 .detail("Press Ctrl+Alt+Space or click the tray icon to open it.")
                 .show();
             return;
@@ -6531,27 +6531,23 @@ fn main() {
                 });
             }),
         ],
-        ..AppSpec::new("OpenCopper", (360.0, 640.0), init, view)
+        ..AppSpec::new("Honcha", (360.0, 640.0), init, view)
     };
-    let sec_spec = SharedWindowSpec::new(
-        "settings",
-        "OpenCopper Settings",
-        (480.0, 620.0),
-        settings_view,
-    )
-    .min_size((380.0, 420.0))
-    .titlebar(Titlebar::new(66.0).controls(false))
-    .options(
-        WindowOptions::default()
-            .transparent(true)
-            .visible(false)
-            .min_size((380.0, 420.0)),
-    )
-    .keep_running()
-    .on_key_capture(settings_key_capture);
+    let sec_spec =
+        SharedWindowSpec::new("settings", "Honcha Settings", (480.0, 620.0), settings_view)
+            .min_size((380.0, 420.0))
+            .titlebar(Titlebar::new(66.0).controls(false))
+            .options(
+                WindowOptions::default()
+                    .transparent(true)
+                    .visible(false)
+                    .min_size((380.0, 420.0)),
+            )
+            .keep_running()
+            .on_key_capture(settings_key_capture);
     let sketch_spec = SharedWindowSpec::new(
         "sketch",
-        "OpenCopper Sketch",
+        "Honcha Sketch",
         (720.0, 560.0),
         sketch_window_view,
     )
@@ -6569,7 +6565,7 @@ fn main() {
     .on_visibility(sketch_on_visibility);
     let tuner_spec = SharedWindowSpec::new(
         "glass-tuner",
-        "OpenCopper Glass Tuner",
+        "Honcha Glass Tuner",
         (430.0, 760.0),
         tuner_view,
     )
@@ -6610,14 +6606,14 @@ fn main() {
                     let hwnd = win32.hwnd.get();
                     HWND.store(hwnd, Ordering::Relaxed);
                     Native::bind_window(hwnd);
-                    eprintln!("opencopper: bound HWND {hwnd:#x}");
+                    eprintln!("honcha: bound HWND {hwnd:#x}");
                     true
                 } else {
                     false
                 }
             });
             if bound != Ok(true) {
-                eprintln!("opencopper: no Win32 handle available (headless or non-Windows)");
+                eprintln!("honcha: no Win32 handle available (headless or non-Windows)");
             }
         })
         .on_ready(move |_| {
@@ -6650,7 +6646,7 @@ mod tests {
         // Counter-unique: the clock alone ties when parallel tests start together.
         static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!("opencopper-rune-test-{}-{n}", std::process::id()))
+        std::env::temp_dir().join(format!("honcha-rune-test-{}-{n}", std::process::id()))
     }
 
     fn test_state() -> State {
@@ -6953,7 +6949,7 @@ mod tests {
     #[test]
     #[ignore = "downloads the real ~80MB setup asset from GitHub; run with --ignored"]
     fn live_download_streams_past_body_limit() {
-        let url = "https://github.com/mahammadismayilov/opencopper/releases/download/v0.3.1/OpenCopper-Setup-0.3.1.exe";
+        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.3.1/Honcha-Setup-0.3.1.exe";
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);

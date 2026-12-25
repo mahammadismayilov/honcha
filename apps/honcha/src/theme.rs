@@ -1,6 +1,6 @@
-//! Adaptive light and dark theme palette tokens for OpenCopper.
+//! Adaptive light and dark theme palette tokens for Honcha.
 
-pub use opencopper::model::ThemeMode as ThemeChoice;
+pub use honcha::model::ThemeMode as ThemeChoice;
 use rune::Color;
 
 fn hex(s: &str) -> Color {

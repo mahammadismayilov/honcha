@@ -1251,6 +1251,53 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "honcha"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "fs2",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
+ "windows 0.61.3",
+]
+
+[[package]]
+name = "honcha-app"
+version = "0.5.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "directories",
+ "embed-resource",
+ "fs2",
+ "honcha",
+ "image",
+ "rune",
+ "rune-fx",
+ "rune-kit",
+ "serde",
+ "serde_json",
+ "ureq",
+ "uuid",
+ "windows 0.62.2",
+]
+
+[[package]]
+name = "honcha-installer"
+version = "0.5.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "embed-resource",
+ "rune",
+ "serde_json",
+ "windows 0.62.2",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2209,53 +2256,6 @@ name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
-
-[[package]]
-name = "opencopper"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "directories",
- "fs2",
- "serde",
- "serde_json",
- "tempfile",
- "uuid",
- "windows 0.61.3",
-]
-
-[[package]]
-name = "opencopper-app"
-version = "0.4.1"
-dependencies = [
- "ab_glyph",
- "anyhow",
- "directories",
- "embed-resource",
- "fs2",
- "image",
- "opencopper",
- "rune",
- "rune-fx",
- "rune-kit",
- "serde",
- "serde_json",
- "ureq",
- "uuid",
- "windows 0.62.2",
-]
-
-[[package]]
-name = "opencopper-installer"
-version = "0.4.1"
-dependencies = [
- "anyhow",
- "directories",
- "embed-resource",
- "rune",
- "serde_json",
- "windows 0.62.2",
-]
 
 [[package]]
 name = "option-ext"

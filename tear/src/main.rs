@@ -1,11 +1,11 @@
-//! Tear model tests for the opencopper `Store` (src/model.rs).
+//! Tear model tests for the honcha `Store` (src/model.rs).
 //!
 //! Run with:  tear test tear/Cargo.toml --runs 100
 //! from the repository root (the `tear` CLI builds and serves this crate).
 
 use std::collections::HashSet;
 
-use opencopper::model::Store;
+use honcha::model::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tear_host::{
@@ -289,7 +289,7 @@ fn main() {
         Box::new(NotesTest),
     ];
     if let Err(err) = serve_tests(tests) {
-        eprintln!("opencopper tear host error: {err}");
+        eprintln!("honcha tear host error: {err}");
         std::process::exit(1);
     }
 }

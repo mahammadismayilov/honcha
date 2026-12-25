@@ -19,18 +19,56 @@ pub enum ThemeMode {
     Dark,
 }
 
-/// Returns the default OpenCopper data directory.
-/// Honors `OPENCOPPER_DATA_DIR` when set to a non-empty value.
+/// Returns the default Honcha data directory.
+/// Honors `HONCHA_DATA_DIR` when set to a non-empty value. On first launch
+/// after the OpenCopper rename, copies existing notes and attachments from
+/// the legacy OpenCopper data directory when the new directory is empty.
 pub fn default_data_dir() -> PathBuf {
-    if let Some(value) = std::env::var_os("OPENCOPPER_DATA_DIR")
+    if let Some(value) = std::env::var_os("HONCHA_DATA_DIR")
         && !value.is_empty()
         && value.to_str().is_none_or(|s| !s.trim().is_empty())
     {
         return PathBuf::from(value);
     }
-    directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper")
-        .map(|d| d.data_local_dir().to_path_buf())
-        .unwrap_or_else(|| PathBuf::from("data"))
+    let Some(dirs) = directories::ProjectDirs::from("io", "Honcha", "Honcha") else {
+        return PathBuf::from("data");
+    };
+    let dir = dirs.data_local_dir().to_path_buf();
+    if let Some(legacy) = directories::ProjectDirs::from("io", "OpenCopper", "OpenCopper") {
+        migrate_legacy_data_dir(&dir, legacy.data_local_dir());
+    }
+    dir
+}
+
+fn migrate_legacy_data_dir(new_dir: &Path, legacy_dir: &Path) {
+    if new_dir.join("notes.json").exists() || !legacy_dir.join("notes.json").exists() {
+        return;
+    }
+    if let Err(err) = copy_data_dir(legacy_dir, new_dir) {
+        eprintln!(
+            "honcha: could not migrate legacy data from {}: {err}",
+            legacy_dir.display()
+        );
+    }
+}
+
+fn copy_data_dir(source: &Path, dest: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dest)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == "instance.lock" || name == "notes.lock" {
+            continue;
+        }
+        let target = dest.join(&name);
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_data_dir(&entry.path(), &target)?;
+        } else if file_type.is_file() && !target.exists() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1307,6 +1345,34 @@ mod tests {
     fn default_data_dir_returns_non_empty_path() {
         let dir = default_data_dir();
         assert!(!dir.as_os_str().is_empty());
+    }
+    #[test]
+    fn migrates_legacy_opencopper_data_once() {
+        let legacy = tempfile::tempdir().unwrap();
+        let new = tempfile::tempdir().unwrap();
+        fs::write(legacy.path().join("notes.json"), r#"{"version":1}"#).unwrap();
+        fs::write(legacy.path().join("instance.lock"), b"").unwrap();
+        fs::create_dir_all(legacy.path().join("attachments")).unwrap();
+        fs::write(legacy.path().join("attachments/a.png"), b"png").unwrap();
+
+        migrate_legacy_data_dir(new.path(), legacy.path());
+        assert_eq!(
+            fs::read_to_string(new.path().join("notes.json")).unwrap(),
+            r#"{"version":1}"#
+        );
+        assert_eq!(
+            fs::read(new.path().join("attachments/a.png")).unwrap(),
+            b"png"
+        );
+        assert!(!new.path().join("instance.lock").exists());
+
+        // Existing new data is never overwritten by a later launch.
+        fs::write(new.path().join("notes.json"), r#"{"version":2}"#).unwrap();
+        migrate_legacy_data_dir(new.path(), legacy.path());
+        assert_eq!(
+            fs::read_to_string(new.path().join("notes.json")).unwrap(),
+            r#"{"version":2}"#
+        );
     }
     #[test]
     fn move_note_handles_concurrent_delete_without_panicking() {

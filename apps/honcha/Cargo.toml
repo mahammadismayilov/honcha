@@ -1,12 +1,12 @@
 [package]
-name = "opencopper-app"
-version = "0.4.1"
+name = "honcha-app"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
-description = "OpenCopper desktop app (Rune UI)"
+description = "Honcha desktop app (Rune UI)"
 
 [[bin]]
-name = "opencopper"
+name = "honcha"
 path = "src/main.rs"
 
 [dependencies]
@@ -15,7 +15,7 @@ rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
 # The framework-free lib crate at the workspace root (model + Win32 native).
 # It has no default features anymore; this just pulls in the library.
-opencopper = { path = "../..", default-features = false }
+honcha = { path = "../..", default-features = false }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
