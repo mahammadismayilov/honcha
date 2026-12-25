@@ -34,7 +34,7 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
             dispersion: 0.14,
             magnification: 1.04,
             shadow: 0.34,
-            rim: 0.55,
+            rim: 0.09,
             tint: rgb(0x1e232a),
             tint_amount: 0.38,
             ..Default::default()
