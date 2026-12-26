@@ -6,7 +6,7 @@
   Built in Rust with <a href="https://github.com/anomalyco/rune">Rune</a> (native GPU UI). No Electron, webview, account, or telemetry.</p>
   <p>
     <a href="https://github.com/mahammadismayilov/honcha/releases/latest">
-      <img src="https://img.shields.io/badge/Download_for_Windows-0.5.0-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download Honcha 0.5.0 for Windows">
+      <img src="https://img.shields.io/badge/Download_for_Windows-0.5.1-0a66d6?style=for-the-badge&logo=windows11&logoColor=white" alt="Download Honcha 0.5.1 for Windows">
     </a>
   </p>
   <p>
@@ -49,11 +49,11 @@
 
 ## Install on Windows
 
-**Installer (recommended):** download [`Honcha-Setup-0.5.0.exe`](https://github.com/mahammadismayilov/honcha/releases/download/v0.5.0/Honcha-Setup-0.5.0.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
+**Installer (recommended):** download [`Honcha-Setup-0.5.1.exe`](https://github.com/mahammadismayilov/honcha/releases/download/v0.5.1/Honcha-Setup-0.5.1.exe) and run it. Per-user install with Start Menu and desktop shortcuts, plus an uninstaller. Silent upgrades are supported with `--auto`.
 
-**Portable:** download [`Honcha-windows-x64.zip`](https://github.com/mahammadismayilov/honcha/releases/download/v0.5.0/Honcha-windows-x64.zip), extract it, and run `Honcha.exe`.
+**Portable:** download [`Honcha-windows-x64.zip`](https://github.com/mahammadismayilov/honcha/releases/download/v0.5.1/Honcha-windows-x64.zip), extract it, and run `Honcha.exe`.
 
-Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direct3D 12-capable graphics driver. The release build is self-contained: no Node, Rust, PowerShell, Cargo checkout, Windows SDK, or separate Visual C++ runtime is needed. Upgrading from OpenCopper: install Honcha 0.5.0 separately; notes and attachments in `%LOCALAPPDATA%\OpenCopper\OpenCopper\data` are copied to `%LOCALAPPDATA%\Honcha\Honcha\data` automatically on first launch.
+Requirements: Windows 10 version 1903 or newer, or Windows 11, x64, with a Direct3D 12-capable graphics driver. The release build is self-contained: no Node, Rust, PowerShell, Cargo checkout, Windows SDK, or separate Visual C++ runtime is needed. Upgrading from OpenCopper: install Honcha separately; notes and attachments in `%LOCALAPPDATA%\OpenCopper\OpenCopper\data` are copied to `%LOCALAPPDATA%\Honcha\Honcha\data` automatically on first launch.
 
 ## Shortcuts
 
@@ -90,7 +90,7 @@ Requirements: [Rust](https://rustup.rs) and Visual Studio Build Tools with **Des
 
 The script activates MSVC tooling, runs tests, builds the release executable, validates the embedded Common Controls v6 manifest with `mt.exe`, builds the custom Rune installer, creates the portable ZIP, and extracts the package for a headless first-render check.
 
-Releases are built by GitHub Actions: bump the version in `Cargo.toml` and the README links, merge to `main`, then push the matching tag (for example `v0.5.0`). The Windows workflow runs the same script, verifies the tag matches `Cargo.toml`, and publishes a GitHub release with the installer and portable ZIP. Main and PR pushes only upload workflow artifacts.
+Releases are built by GitHub Actions: bump the version in `Cargo.toml` and the README links, merge to `main`, then push the matching tag (for example `v0.5.1`). The Windows workflow runs the same script, verifies the tag matches `Cargo.toml`, and publishes a GitHub release with the installer and portable ZIP. Main and PR pushes only upload workflow artifacts.
 
 For development, run the app from a checkout:
 
