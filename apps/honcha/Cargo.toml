@@ -23,9 +23,9 @@ directories = "6"
 fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 ab_glyph = "0.2.32"
-# Version anchor and WinHTTP updater: pin 0.62.2 so gpu-allocator, wgpu-hal,
-# the root honcha lib, and this app all share one windows crate.
-windows = { version = "=0.62.2", features = ["Win32_Networking_WinHttp"] }
+# Version anchor: pin 0.62.2 so gpu-allocator, wgpu-hal, the root honcha lib
+# (which hosts the WinHTTP updater), and this app all share one windows crate.
+windows = "=0.62.2"
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [build-dependencies]
