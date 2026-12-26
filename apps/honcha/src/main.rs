@@ -1403,7 +1403,8 @@ impl State {
     /// Port of GPUI `Copper::visible`: section -> note indices, store order.
     fn visible(&self) -> HashMap<Uuid, Vec<usize>> {
         let query = self.search.text.to_lowercase();
-        let mut grouped = HashMap::with_capacity(self.store.data.sections.len());
+        let mut grouped =
+            HashMap::<Uuid, Vec<usize>>::with_capacity(self.store.data.sections.len());
         for (index, n) in self.store.data.notes.iter().enumerate() {
             if (self.all
                 || !query.is_empty()
