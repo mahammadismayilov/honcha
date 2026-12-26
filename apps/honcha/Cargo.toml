@@ -23,13 +23,9 @@ directories = "6"
 fs2 = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 ab_glyph = "0.2.32"
-ureq = "3"
-# Version anchor (not used directly): gpu-allocator's `windows` requirement
-# is a wide range, and cargo may resolve its edge to 0.61.3 while wgpu-hal
-# uses 0.62.2 — duplicate-type errors across the D3D12 FFI boundary.
-# Pinning here forces gpu-allocator onto wgpu-hal's 0.62.2; the lib crate's
-# `windows = "0.61"` stays a separate, incompatible copy as before.
-windows = "=0.62.2"
+# Version anchor and WinHTTP updater: pin 0.62.2 so gpu-allocator, wgpu-hal,
+# the root honcha lib, and this app all share one windows crate.
+windows = { version = "=0.62.2", features = ["Win32_Networking_WinHttp"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 
 [build-dependencies]

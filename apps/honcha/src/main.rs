@@ -981,17 +981,277 @@ struct DropTarget {
 const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/mahammadismayilov/honcha/releases/latest";
 
+#[cfg(target_os = "windows")]
+mod winhttp {
+    use std::{ffi::c_void, fs::File, io::Write, path::Path};
+    use windows::{
+        Win32::Networking::WinHttp::{
+            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_FLAG_SECURE, WINHTTP_OPEN_REQUEST_FLAGS,
+            WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_DEFAULT,
+            WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_STATUS_CODE, WinHttpCloseHandle,
+            WinHttpConnect, WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData,
+            WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+        },
+        core::PCWSTR,
+    };
+
+    struct HttpUrl {
+        host: String,
+        path: String,
+        port: u16,
+        secure: bool,
+    }
+
+    struct Handle(*mut c_void);
+
+    impl Handle {
+        fn new(ptr: *mut c_void, what: &str) -> Result<Self, String> {
+            if ptr.is_null() {
+                return Err(format!(
+                    "{what} failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            Ok(Self(ptr))
+        }
+
+        fn raw(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = WinHttpCloseHandle(self.0);
+            }
+        }
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn parse_url(url: &str) -> Result<HttpUrl, String> {
+        let (secure, rest) = if let Some(rest) = url.strip_prefix("https://") {
+            (true, rest)
+        } else if let Some(rest) = url.strip_prefix("http://") {
+            (false, rest)
+        } else {
+            return Err(format!("Unsupported URL: {url}"));
+        };
+        let (authority, path) = match rest.find('/') {
+            Some(index) => (&rest[..index], &rest[index..]),
+            None => (rest, "/"),
+        };
+        if authority.is_empty() {
+            return Err("URL is missing a host".into());
+        }
+        let (host, port) = match authority.rsplit_once(':') {
+            Some((host, port)) => (
+                host,
+                port.parse::<u16>()
+                    .map_err(|_| "Invalid URL port".to_string())?,
+            ),
+            None => (authority, if secure { 443 } else { 80 }),
+        };
+        if host.is_empty() {
+            return Err("URL is missing a host".into());
+        }
+        Ok(HttpUrl {
+            host: host.to_string(),
+            path: path.to_string(),
+            port,
+            secure,
+        })
+    }
+
+    fn open_request(url: &str, accept: Option<&str>) -> Result<(Handle, Handle, Handle), String> {
+        let parsed = parse_url(url)?;
+        let agent = wide("Honcha-Updater");
+        let session = Handle::new(
+            unsafe {
+                WinHttpOpen(
+                    PCWSTR(agent.as_ptr()),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    0,
+                )
+            },
+            "WinHttpOpen",
+        )?;
+        unsafe {
+            let _ = WinHttpSetTimeouts(session.raw(), 15_000, 15_000, 30_000, 120_000);
+        }
+        let host = wide(&parsed.host);
+        let connect = Handle::new(
+            unsafe { WinHttpConnect(session.raw(), PCWSTR(host.as_ptr()), parsed.port, 0) },
+            "WinHttpConnect",
+        )?;
+        let verb = wide("GET");
+        let path = wide(&parsed.path);
+        let flags = if parsed.secure {
+            WINHTTP_FLAG_SECURE
+        } else {
+            WINHTTP_OPEN_REQUEST_FLAGS(0)
+        };
+        let request = Handle::new(
+            unsafe {
+                WinHttpOpenRequest(
+                    connect.raw(),
+                    PCWSTR(verb.as_ptr()),
+                    PCWSTR(path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    std::ptr::null(),
+                    flags,
+                )
+            },
+            "WinHttpOpenRequest",
+        )?;
+        let policy = WINHTTP_OPTION_REDIRECT_POLICY_DEFAULT.to_ne_bytes();
+        unsafe {
+            let _ = WinHttpSetOption(
+                Some(request.raw() as *const c_void),
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                Some(policy.as_slice()),
+            );
+        }
+        // WinHttpOpen already sets the session User-Agent; send only Accept.
+        let headers: Vec<u16> = accept
+            .map(|accept| format!("Accept: {accept}\r\n"))
+            .unwrap_or_default()
+            .encode_utf16()
+            .collect();
+        let headers = if headers.is_empty() {
+            None
+        } else {
+            Some(headers.as_slice())
+        };
+        unsafe {
+            WinHttpSendRequest(request.raw(), headers, None, 0, 0, 0)
+                .map_err(|e| format!("WinHttpSendRequest failed: {e}"))?;
+            WinHttpReceiveResponse(request.raw(), std::ptr::null_mut())
+                .map_err(|e| format!("WinHttpReceiveResponse failed: {e}"))?;
+        }
+        let mut status = 0u32;
+        let mut len = std::mem::size_of::<u32>() as u32;
+        let queried = unsafe {
+            WinHttpQueryHeaders(
+                request.raw(),
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                PCWSTR::null(),
+                Some((&mut status as *mut u32).cast()),
+                &mut len,
+                std::ptr::null_mut(),
+            )
+        };
+        if queried.is_err() || !(200..300).contains(&status) {
+            return Err(format!("Request failed (HTTP {status})"));
+        }
+        Ok((session, connect, request))
+    }
+
+    pub fn get(url: &str, accept: Option<&str>) -> Result<Vec<u8>, String> {
+        let (_session, _connect, request) = open_request(url, accept)?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let mut read = 0u32;
+            unsafe {
+                WinHttpReadData(
+                    request.raw(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read,
+                )
+                .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+            }
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+            if out.len() > 8 * 1024 * 1024 {
+                return Err("Updater response is too large".into());
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn download(url: &str, dest: &Path) -> Result<(), String> {
+        let (_session, _connect, request) = open_request(url, None)?;
+        let mut file =
+            File::create(dest).map_err(|e| format!("Could not create {}: {e}", dest.display()))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        let result = (|| -> Result<(), String> {
+            loop {
+                let mut read = 0u32;
+                unsafe {
+                    WinHttpReadData(
+                        request.raw(),
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as u32,
+                        &mut read,
+                    )
+                    .map_err(|e| format!("WinHttpReadData failed: {e}"))?;
+                }
+                if read == 0 {
+                    break;
+                }
+                file.write_all(&buf[..read as usize])
+                    .map_err(|e| format!("Could not write updater download: {e}"))?;
+            }
+            file.flush()
+                .map_err(|e| format!("Could not flush updater download: {e}"))?;
+            Ok(())
+        })();
+        if result.is_err() {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+        }
+        result
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn parses_https_urls_with_ports_and_queries() {
+            let url = parse_url("https://api.github.com/repos/x/y/releases/latest?page=1").unwrap();
+            assert_eq!(url.host, "api.github.com");
+            assert_eq!(url.path, "/repos/x/y/releases/latest?page=1");
+            assert_eq!(url.port, 443);
+            assert!(url.secure);
+            let local = parse_url("http://localhost:8080/a/b").unwrap();
+            assert_eq!(local.host, "localhost");
+            assert_eq!(local.path, "/a/b");
+            assert_eq!(local.port, 8080);
+            assert!(!local.secure);
+            assert!(parse_url("ftp://example.com").is_err());
+            assert!(parse_url("https:///missing-host").is_err());
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod winhttp {
+    use std::path::Path;
+
+    pub fn get(_url: &str, _accept: Option<&str>) -> Result<Vec<u8>, String> {
+        Err("The updater requires Windows WinHTTP".into())
+    }
+
+    pub fn download(_url: &str, _dest: &Path) -> Result<(), String> {
+        Err("The updater requires Windows WinHTTP".into())
+    }
+}
+
 /// Returns Some((version, setup_asset_url)) when a newer release exists.
 fn check_latest_release() -> Result<Option<(String, String)>, String> {
-    let mut resp = ureq::get(RELEASES_LATEST_URL)
-        .header("User-Agent", "Honcha-Updater")
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?;
-    let text = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let body = winhttp::get(RELEASES_LATEST_URL, Some("application/vnd.github+json"))?;
+    let text = String::from_utf8(body).map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let tag = v["tag_name"]
         .as_str()
@@ -1017,16 +1277,8 @@ fn check_latest_release() -> Result<Option<(String, String)>, String> {
 }
 
 fn download_setup(url: &str, version: &str) -> Result<PathBuf, String> {
-    let mut resp = ureq::get(url)
-        .header("User-Agent", "Honcha-Updater")
-        .call()
-        .map_err(|e| e.to_string())?;
-    // read_to_vec() caps at a few MB by default; stream to disk instead so the
-    // ~80MB setup asset is not limited (or held in memory).
     let dest = std::env::temp_dir().join(format!("Honcha-Setup-{version}.exe"));
-    let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-    let mut reader = resp.body_mut().as_reader();
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    winhttp::download(url, &dest)?;
     Ok(dest)
 }
 
@@ -6957,9 +7209,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the real ~80MB setup asset from GitHub; run with --ignored"]
+    #[ignore = "downloads the real setup asset from GitHub; run with --ignored"]
     fn live_download_streams_past_body_limit() {
-        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.3.1/Honcha-Setup-0.3.1.exe";
+        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.0/Honcha-Setup-0.5.0.exe";
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);

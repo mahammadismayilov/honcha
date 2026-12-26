@@ -5,9 +5,9 @@ edition = "2024"
 license = "MIT"
 description = "A native, local Windows prompt backlog and scratchpad"
 
-# The lib crate (model + Win32 native layer) stays on windows 0.61; the
-# Rune app in apps/honcha anchors its own windows 0.62.2 copy for
-# wgpu-hal/gpu-allocator. See DECISIONS.md.
+# One windows crate across the whole workspace: match the 0.62.2 copy that
+# wgpu-hal/gpu-allocator resolve so Cargo does not build a second Win32 tree.
+# See DECISIONS.md.
 [workspace]
 members = ["apps/honcha", "apps/installer"]
 default-members = ["apps/honcha"]
@@ -22,7 +22,7 @@ tempfile = "3"
 fs2 = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Security", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem"] }
+windows = { version = "=0.62.2", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Accessibility", "Win32_System_Com", "Win32_System_Diagnostics_Debug", "Win32_System_Memory", "Win32_System_DataExchange", "Win32_System_Ole", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_Security", "Win32_UI_Shell", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem"] }
 
 [profile.dev]
 debug = 0

@@ -2,8 +2,9 @@
 //!
 //! Single-window wizard with Honcha styling: Welcome -> Options ->
 //! Installing (per-step progress) -> Done, plus an `--uninstall` mode.
-//! The app payload (Honcha.exe) is embedded at compile time from
-//! `payload/Honcha.exe` (staged by scripts/build-windows.ps1).
+//! The app payload (Honcha.exe and honcha-cli.exe) is staged raw-deflect
+//! compressed by scripts/build-windows.ps1 as `payload/*.deflate` and
+//! decompressed at install time to keep the setup binary smaller.
 //! Installs per-user to %LOCALAPPDATA%\Programs\Honcha — no admin
 //! rights needed. Uninstall never touches the user's notes data dir.
 
@@ -16,11 +17,13 @@ use rune::{
 };
 use std::path::{Path, PathBuf};
 
-static PAYLOAD_EXE: &[u8] =
-    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/payload/Honcha.exe"));
+static PAYLOAD_EXE: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/payload/Honcha.exe.deflate"
+));
 static PAYLOAD_CLI_EXE: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/payload/honcha-cli.exe"
+    "/payload/honcha-cli.exe.deflate"
 ));
 static README_TEXT: &str = include_str!("../../../README.md");
 static LICENSE_TEXT: &str = include_str!("../../../LICENSE");
@@ -292,6 +295,16 @@ impl State {
 // Install / uninstall steps (shared by sync headless and async task paths)
 // ---------------------------------------------------------------------------
 
+fn decompress_payload(payload: &[u8], name: &str) -> anyhow::Result<Vec<u8>> {
+    use flate2::read::DeflateDecoder;
+    use std::io::Read;
+    let mut out = Vec::with_capacity(payload.len().saturating_mul(2));
+    DeflateDecoder::new(payload)
+        .read_to_end(&mut out)
+        .map_err(|e| anyhow::anyhow!("Could not decompress {name}: {e}"))?;
+    Ok(out)
+}
+
 fn write_with_retry(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     // The previous app instance may still be exiting (common in --auto
     // upgrades): retry briefly while the exe lock clears.
@@ -318,9 +331,12 @@ fn run_install_steps(
 ) -> Result<(), String> {
     report(0, StepState::Active);
     std::fs::create_dir_all(dir).map_err(|e| format!("Could not create {dir:?}: {e}"))?;
-    write_with_retry(&dir.join("Honcha.exe"), PAYLOAD_EXE)
+    let exe_bytes = decompress_payload(PAYLOAD_EXE, "Honcha.exe").map_err(|e| e.to_string())?;
+    write_with_retry(&dir.join("Honcha.exe"), &exe_bytes)
         .map_err(|e| format!("Could not write Honcha.exe: {e}"))?;
-    write_with_retry(&dir.join("honcha-cli.exe"), PAYLOAD_CLI_EXE)
+    let cli_bytes =
+        decompress_payload(PAYLOAD_CLI_EXE, "honcha-cli.exe").map_err(|e| e.to_string())?;
+    write_with_retry(&dir.join("honcha-cli.exe"), &cli_bytes)
         .map_err(|e| format!("Could not write honcha-cli.exe: {e}"))?;
     report(0, StepState::Done);
 
