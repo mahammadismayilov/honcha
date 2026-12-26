@@ -198,6 +198,12 @@ impl Native {
     pub fn bind_window(handle: isize) {
         windows_impl::bind_window(handle);
     }
+    /// Disables DWM's native non-client frame so transparent custom-frame windows
+    /// do not draw a stray Win11 8 px border/shadow outside Rune's own clipped shell.
+    #[cfg(windows)]
+    pub fn disable_native_frame(handle: isize) {
+        windows_impl::disable_native_frame(handle);
+    }
     #[cfg(windows)]
     pub fn set_panel_owner(handle: isize) -> anyhow::Result<()> {
         windows_impl::set_panel_owner(handle)
@@ -229,6 +235,11 @@ mod windows_impl {
         Win32::{
             Foundation::{
                 GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+            },
+            Graphics::Dwm::{
+                DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED,
+                DWMWA_NCRENDERING_POLICY, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
+                DwmSetWindowAttribute,
             },
             Graphics::Gdi::{
                 BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreateBitmap, CreatePalette,
@@ -312,6 +323,30 @@ mod windows_impl {
             )?;
         }
         Ok(())
+    }
+    pub fn disable_native_frame(handle: isize) {
+        let hwnd = HWND(handle as *mut _);
+        if !own(hwnd) {
+            return;
+        }
+        let policy = DWMNCRP_DISABLED;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_NCRENDERING_POLICY,
+                (&policy as *const DWMNCRENDERINGPOLICY).cast(),
+                std::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
+            )
+        };
+        let corner = DWMWCP_DONOTROUND;
+        let _ = unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE,
+                (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+                std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+            )
+        };
     }
     pub fn bind_window(handle: isize) {
         let hwnd = HWND(handle as *mut _);
