@@ -1,6 +1,11 @@
-param([switch]$SkipTests)
+param(
+    [switch]$SkipTests,
+    [ValidateSet('release', 'release-fast')]
+    [string]$Profile = 'release'
+)
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
+$targetDir = Join-Path 'target' $Profile
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { throw 'Install Rust from https://rustup.rs, then reopen PowerShell.' }
 if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
@@ -19,14 +24,14 @@ if (-not $SkipTests) {
     cargo test --workspace --exclude honcha-installer --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 }
-cargo build --release --locked
+cargo build --profile $Profile --locked
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-cargo build --release --locked -p honcha --bin honcha-cli
+cargo build --profile $Profile --locked -p honcha --bin honcha-cli
 if ($LASTEXITCODE -ne 0) { throw 'CLI build failed.' }
 # Validate the executable's resource, rather than trusting a source manifest.
 $mt = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\mt.exe') | Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $mt) { throw 'Windows SDK manifest tool mt.exe was not found.' }
-$binary = (Resolve-Path target\release\honcha.exe).Path
+$binary = (Resolve-Path (Join-Path $targetDir 'honcha.exe')).Path
 $manifestOutput = Join-Path $env:TEMP ('honcha-manifest-' + [guid]::NewGuid() + '.xml')
 try {
     & $mt.FullName "-inputresource:$binary;#1" "-out:$manifestOutput"
@@ -38,8 +43,8 @@ try {
     Remove-Item $manifestOutput -ErrorAction SilentlyContinue
 }
 New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target\release\honcha.exe dist\Honcha.exe
-Copy-Item target\release\honcha-cli.exe dist\honcha-cli.exe
+Copy-Item (Join-Path $targetDir 'honcha.exe') dist\Honcha.exe
+Copy-Item (Join-Path $targetDir 'honcha-cli.exe') dist\honcha-cli.exe
 Copy-Item README.md, LICENSE, THIRD_PARTY.md dist
 Copy-Item LICENSES dist -Recurse -Force
 Compress-Archive -Path dist\Honcha.exe, dist\honcha-cli.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\Honcha-windows-x64.zip -Force
@@ -58,12 +63,12 @@ function Compress-Payload([string]$SourcePath, [string]$Destination) {
     } finally { $sourceStream.Dispose() }
 }
 Remove-Item (Join-Path $payloadDir 'Honcha.exe'), (Join-Path $payloadDir 'honcha-cli.exe') -ErrorAction SilentlyContinue
-Compress-Payload (Resolve-Path target\release\honcha.exe).Path (Join-Path $payloadDir 'Honcha.exe.deflate')
-Compress-Payload (Resolve-Path target\release\honcha-cli.exe).Path (Join-Path $payloadDir 'honcha-cli.exe.deflate')
-cargo build --release --locked -p honcha-installer
+Compress-Payload (Resolve-Path (Join-Path $targetDir 'honcha.exe')).Path (Join-Path $payloadDir 'Honcha.exe.deflate')
+Compress-Payload (Resolve-Path (Join-Path $targetDir 'honcha-cli.exe')).Path (Join-Path $payloadDir 'honcha-cli.exe.deflate')
+cargo build --profile $Profile --locked -p honcha-installer
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
-Copy-Item target\release\honcha-setup.exe "dist\Honcha-Setup-$version.exe"
+Copy-Item (Join-Path $targetDir 'honcha-setup.exe') "dist\Honcha-Setup-$version.exe"
 & ./scripts/test-windows-package.ps1 -Archive dist\Honcha-windows-x64.zip
 Get-FileHash dist\Honcha-windows-x64.zip -Algorithm SHA256
 Write-Host 'Built dist\Honcha-windows-x64.zip. Extract the ZIP and run Honcha.exe.'
