@@ -267,8 +267,11 @@ fn chrome_insets(s: &State) -> (f32, f32) {
     (top, bottom)
 }
 
-/// Win11 default window corner radius; the window goes square when maximized.
-const WINDOW_RADIUS: f32 = 8.0;
+/// Rounded app-window shell radius for main, Settings, Glass Tuner, and detached
+/// Sketch windows; maximized windows go square.
+const WINDOW_RADIUS: f32 = 24.0;
+/// Inner radius for note cards and the sketch canvas.
+const CARD_RADIUS: f32 = 8.0;
 fn window_radius(maximized: bool) -> f32 {
     if maximized { 0.0 } else { WINDOW_RADIUS }
 }
@@ -3275,7 +3278,7 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         .role("button")
         .label("Select note")
         .w_full()
-        .radius(WINDOW_RADIUS)
+        .radius(CARD_RADIUS)
         .border(
             2.0,
             if selected {
@@ -3488,8 +3491,8 @@ fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, anima
         .key("sketch-canvas")
         .w_full()
         .h_full()
-        .radius(WINDOW_RADIUS)
-        .clip_rounded(WINDOW_RADIUS)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
         .cursor(Cursor::Crosshair)
         .pointer_buttons([PointerButton::Secondary])
         .on_drag(|s: &mut State, d, tx| match tx.button() {
@@ -3578,8 +3581,8 @@ fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, anima
         .w_full()
         .grow(1.0)
         .min_h(if in_window { 200.0 } else { 180.0 })
-        .radius(WINDOW_RADIUS)
-        .clip_rounded(WINDOW_RADIUS)
+        .radius(CARD_RADIUS)
+        .clip_rounded(CARD_RADIUS)
         .fill(p.sketch_canvas_bg);
     if let Some(bg) = &s.sketch.background_pixels {
         let (bx, by, bw, bh) = sketch_bg_rect(s.sketch.pan, s.sketch.zoom, (view_w, view_h));
@@ -3605,7 +3608,7 @@ fn sketch_panel(s: &State, p: &Palette, fullscreen: bool, in_window: bool, anima
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .radius(WINDOW_RADIUS)
+            .radius(CARD_RADIUS)
             .border(1.0, p.line)
             .inert(),
     );
@@ -6978,7 +6981,7 @@ mod tests {
     #[test]
     #[ignore = "downloads the real setup asset from GitHub; run with --ignored"]
     fn live_download_streams_past_body_limit() {
-        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.3/Honcha-Setup-0.5.3.exe";
+        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.4/Honcha-Setup-0.5.4.exe";
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);
