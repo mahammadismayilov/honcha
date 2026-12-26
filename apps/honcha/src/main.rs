@@ -25,6 +25,7 @@
 
 use honcha::{
     glass_tuning::{GlassTuning, LensTuning, SurfaceModes, SurfaceTuning, hex_rgb_bytes, rgb_hex},
+    http,
     model::{
         Attachment, HOTKEY_ALT, HOTKEY_CTRL, HOTKEY_SHIFT, HOTKEY_WIN, Hotkey, Note, Store,
         default_data_dir,
@@ -983,15 +984,8 @@ const RELEASES_LATEST_URL: &str =
 
 /// Returns Some((version, setup_asset_url)) when a newer release exists.
 fn check_latest_release() -> Result<Option<(String, String)>, String> {
-    let mut resp = ureq::get(RELEASES_LATEST_URL)
-        .header("User-Agent", "Honcha-Updater")
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|e| e.to_string())?;
-    let text = resp
-        .body_mut()
-        .read_to_string()
-        .map_err(|e| e.to_string())?;
+    let body = http::get(RELEASES_LATEST_URL, Some("application/vnd.github+json"))?;
+    let text = String::from_utf8(body).map_err(|e| e.to_string())?;
     let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
     let tag = v["tag_name"]
         .as_str()
@@ -1017,16 +1011,8 @@ fn check_latest_release() -> Result<Option<(String, String)>, String> {
 }
 
 fn download_setup(url: &str, version: &str) -> Result<PathBuf, String> {
-    let mut resp = ureq::get(url)
-        .header("User-Agent", "Honcha-Updater")
-        .call()
-        .map_err(|e| e.to_string())?;
-    // read_to_vec() caps at a few MB by default; stream to disk instead so the
-    // ~80MB setup asset is not limited (or held in memory).
     let dest = std::env::temp_dir().join(format!("Honcha-Setup-{version}.exe"));
-    let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
-    let mut reader = resp.body_mut().as_reader();
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    http::download(url, &dest)?;
     Ok(dest)
 }
 
@@ -6957,9 +6943,9 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "downloads the real ~80MB setup asset from GitHub; run with --ignored"]
+    #[ignore = "downloads the real setup asset from GitHub; run with --ignored"]
     fn live_download_streams_past_body_limit() {
-        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.3.1/Honcha-Setup-0.3.1.exe";
+        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.0/Honcha-Setup-0.5.0.exe";
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);

@@ -43,10 +43,23 @@ Copy-Item target\release\honcha-cli.exe dist\honcha-cli.exe
 Copy-Item README.md, LICENSE, THIRD_PARTY.md dist
 Copy-Item LICENSES dist -Recurse -Force
 Compress-Archive -Path dist\Honcha.exe, dist\honcha-cli.exe, dist\README.md, dist\LICENSE, dist\THIRD_PARTY.md, dist\LICENSES -DestinationPath dist\Honcha-windows-x64.zip -Force
-# Custom installer: stage the app payload, then build the Rune setup binary.
-New-Item -ItemType Directory -Force apps\installer\payload | Out-Null
-Copy-Item target\release\honcha.exe apps\installer\payload\Honcha.exe -Force
-Copy-Item target\release\honcha-cli.exe apps\installer\payload\honcha-cli.exe -Force
+# Custom installer: stage a raw-deflate compressed app payload, then build the
+# Rune setup binary (apps/installer inflates it at install time).
+$payloadDir = Join-Path (Get-Location) 'apps\installer\payload'
+New-Item -ItemType Directory -Force $payloadDir | Out-Null
+function Compress-Payload([string]$SourcePath, [string]$Destination) {
+    $sourceStream = [System.IO.File]::OpenRead($SourcePath)
+    try {
+        $destStream = [System.IO.File]::Create($Destination)
+        try {
+            $deflate = [System.IO.Compression.DeflateStream]::new($destStream, [System.IO.Compression.CompressionLevel]::Optimal, $true)
+            try { $sourceStream.CopyTo($deflate) } finally { $deflate.Dispose() }
+        } finally { $destStream.Dispose() }
+    } finally { $sourceStream.Dispose() }
+}
+Remove-Item (Join-Path $payloadDir 'Honcha.exe'), (Join-Path $payloadDir 'honcha-cli.exe') -ErrorAction SilentlyContinue
+Compress-Payload (Resolve-Path target\release\honcha.exe).Path (Join-Path $payloadDir 'Honcha.exe.deflate')
+Compress-Payload (Resolve-Path target\release\honcha-cli.exe).Path (Join-Path $payloadDir 'honcha-cli.exe.deflate')
 cargo build --release --locked -p honcha-installer
 if ($LASTEXITCODE -ne 0) { throw 'Installer build failed.' }
 $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches.Groups[1].Value
