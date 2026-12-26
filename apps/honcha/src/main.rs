@@ -6993,7 +6993,7 @@ mod tests {
     #[test]
     #[ignore = "downloads the real setup asset from GitHub; run with --ignored"]
     fn live_download_streams_past_body_limit() {
-        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.4/Honcha-Setup-0.5.4.exe";
+        let url = "https://github.com/mahammadismayilov/honcha/releases/download/v0.5.5/Honcha-Setup-0.5.5.exe";
         let path = download_setup(url, "live-test").expect("download should stream to disk");
         let size = std::fs::metadata(&path).unwrap().len();
         let _ = std::fs::remove_file(&path);
