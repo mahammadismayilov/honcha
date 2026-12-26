@@ -1178,13 +1178,17 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
 /// Thumbnail preview for an attachment, memoized by attachment id. Only
 /// image-extension attachments are decoded; any failure caches as None so
 /// the caller renders the filename chip fallback.
+fn has_image_extension(id: &str) -> bool {
+    let Some((_, ext)) = id.rsplit_once('.') else {
+        return false;
+    };
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 fn preview_for_attachment(s: &State, attachment: &Attachment) -> Option<AttachmentPreview> {
-    let ext = attachment
-        .id
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+    if !has_image_extension(&attachment.id) {
         return None;
     }
     let cache = s.cache.as_ref()?;
@@ -1342,29 +1346,70 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Case-insensitive substring check. `needle_lower` is already lowercased;
+/// ASCII queries avoid per-note Unicode lowercase allocations.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() && haystack.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        hay.windows(needle.len()).any(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        })
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Matches a note's text, source, or attachment names. A query containing
+/// whitespace can also span the field separator, matching the old joined-text
+/// search behavior.
+fn note_matches_query(note: &Note, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if contains_case_insensitive(&note.text, query)
+        || contains_case_insensitive(&note.source, query)
+        || note
+            .attachments
+            .iter()
+            .any(|a| contains_case_insensitive(&a.name, query))
+    {
+        return true;
+    }
+    if !query.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut hay = String::new();
+    hay.push_str(&note.text);
+    hay.push(' ');
+    hay.push_str(&note.source);
+    for attachment in &note.attachments {
+        hay.push(' ');
+        hay.push_str(&attachment.name);
+    }
+    contains_case_insensitive(&hay, query)
+}
+
 impl State {
     /// Port of GPUI `Copper::visible`: section -> note indices, store order.
     fn visible(&self) -> HashMap<Uuid, Vec<usize>> {
         let query = self.search.text.to_lowercase();
-        let mut grouped = HashMap::<Uuid, Vec<usize>>::new();
+        let mut grouped = HashMap::with_capacity(self.store.data.sections.len());
         for (index, n) in self.store.data.notes.iter().enumerate() {
             if (self.all
                 || !query.is_empty()
                 || n.section_id == self.store.data.settings.active_section)
                 && (self.show_done || !n.done)
-                && (query.is_empty()
-                    || format!(
-                        "{} {} {}",
-                        n.text,
-                        n.source,
-                        n.attachments
-                            .iter()
-                            .map(|a| a.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&query))
+                && note_matches_query(n, &query)
             {
                 grouped.entry(n.section_id).or_default().push(index);
             }
@@ -1813,12 +1858,7 @@ impl State {
         };
         tx.open_files(options, |s: &mut State, result, _tx| match result {
             Ok(Some(paths)) => {
-                for path in paths {
-                    match s.store.attach(&path) {
-                        Ok(a) => s.pending.push(a),
-                        Err(e) => s.set_status(e.to_string()),
-                    }
-                }
+                s.attach_paths(&paths);
             }
             Ok(None) => {}
             Err(e) => s.set_status(format!("File dialog unavailable: {e}")),
@@ -1912,7 +1952,9 @@ impl State {
                 .as_nanos();
             let file = std::env::temp_dir().join(format!("honcha-sketch-{nanos}.png"));
             std::fs::write(&file, self.sketch.png()?)?;
-            let mut attachment = self.store.attach(&file)?;
+            let attached = self.store.attach(&file);
+            let _ = std::fs::remove_file(&file);
+            let mut attachment = attached?;
             attachment.name = "Sketch.png".into();
             self.pending.push(attachment);
             self.drawing_open = false;
@@ -2180,7 +2222,7 @@ impl State {
             .data
             .sections
             .iter()
-            .filter(|section| query.is_empty() || section.name.to_lowercase().contains(&query))
+            .filter(|section| contains_case_insensitive(&section.name, &query))
             .map(|section| section.id)
             .collect()
     }
@@ -2497,6 +2539,12 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+fn settings_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
+    if !visible {
+        s.recording_chord = None;
+    }
 }
 
 fn settings_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -3169,6 +3217,7 @@ struct NoteCardView<'a> {
     dragging: bool,
     drop_bar: Option<DropBar>,
     previews: &'a [Option<AttachmentPreview>],
+    markdown_style: &'a MarkdownStyle,
     palette: Palette,
 }
 
@@ -3210,10 +3259,9 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         });
     // Upstream's own tests render via MarkdownStyle (not build(&Kit)) with
     // min_w(0) on the markdown element inside a width-constrained box.
-    let style = MarkdownStyle::neutral(p.is_dark);
     let markdown = Markdown::new(note.text.clone())
         .wrap_anywhere(true)
-        .render(&style)
+        .render(view.markdown_style)
         .key(format!("md/{id}"))
         .min_w(0.0);
     let body_text = if collapsed {
@@ -3247,7 +3295,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         let attachment_clone = attachment.clone();
         let drag_id = attachment.id.clone();
         let thumb = if compact {
-            attachment_thumb_sized(preview, 140.0, 96.0, 44.0, 8.0, p.line)
+            // Two columns must fit the 320 px minimum window width.
+            attachment_thumb_sized(preview, 112.0, 96.0, 40.0, 8.0, p.line)
         } else {
             attachment_thumb(preview, p.line)
         };
@@ -3275,10 +3324,13 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
                 s.lightbox = Some(attachment_clone.clone());
             })
             .child(
-                col()
-                    .gap(4.0)
-                    .child(thumb)
-                    .child(text(attachment.name.clone()).font(small()).color(p.muted)),
+                col().gap(4.0).child(thumb).child(
+                    text(attachment.name.clone())
+                        .font(small())
+                        .color(p.muted)
+                        .w_full()
+                        .truncate(),
+                ),
             )
     };
     if images.len() == 1 {
@@ -3330,7 +3382,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
             .child(
                 text(format!("↗ {}", attachment.name))
                     .font(type_::LABEL)
-                    .color(p.accent),
+                    .color(p.accent)
+                    .wrap_anywhere(),
             );
         body = body.child(chip);
     }
@@ -5713,7 +5766,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(section_outline),
         );
 
-    let visible = s.visible();
     let (top_inset, bottom_inset) = chrome_insets(s);
     let mut notes = col()
         .key("notes")
@@ -5722,98 +5774,103 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(14.0)
         .pt(top_inset)
         .pb(bottom_inset);
-    for section in &s.store.data.sections {
-        let section_id = section.id;
-        let drag = s.note_drag.as_ref().filter(|d| d.active);
-        let section_drop_highlight = drag.is_some_and(|d| {
-            d.target.is_some_and(|t| {
-                t.section_id == section.id
-                    && t.before.is_none()
-                    && visible.get(&section.id).is_none_or(|v| {
-                        v.is_empty() || (v.len() == 1 && s.store.data.notes[v[0]].id == d.id)
-                    })
-            })
-        });
-        notes = notes.child(
-            row()
-                .key(format!("section/{}", section.id))
-                .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
-                    s.section_rects.insert(section_id, rect);
-                    tx.live_only();
-                })
-                .w_full()
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().role("button")
-                        .label("Set active section")
-                        .on_press(move |s: &mut State| {
-                            let _ = s.store.change(|d| {
-                                d.settings.active_section = section_id;
-                                Ok(())
-                            });
-                            s.all = true;
+    if !s.drawing_open {
+        let visible = s.visible();
+        let markdown_style = MarkdownStyle::neutral(p.is_dark);
+        for section in &s.store.data.sections {
+            let section_id = section.id;
+            let drag = s.note_drag.as_ref().filter(|d| d.active);
+            let section_drop_highlight = drag.is_some_and(|d| {
+                d.target.is_some_and(|t| {
+                    t.section_id == section.id
+                        && t.before.is_none()
+                        && visible.get(&section.id).is_none_or(|v| {
+                            v.is_empty() || (v.len() == 1 && s.store.data.notes[v[0]].id == d.id)
                         })
-                        .child(
-                            text(section.name.to_uppercase())
-                                .font(type_::SECTION)
-                                .color(if section_drop_highlight {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                }),
-                        ),
-                )
-                .child(
-                    el().grow(1.0)
-                        .h(if section_drop_highlight { 2.0 } else { 1.0 })
-                        .fill(if section_drop_highlight {
-                            p.accent
+                })
+            });
+            notes = notes.child(
+                row()
+                    .key(format!("section/{}", section.id))
+                    .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                        s.section_rects.insert(section_id, rect);
+                        tx.live_only();
+                    })
+                    .w_full()
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().role("button")
+                            .label("Set active section")
+                            .on_press(move |s: &mut State| {
+                                let _ = s.store.change(|d| {
+                                    d.settings.active_section = section_id;
+                                    Ok(())
+                                });
+                                s.all = true;
+                            })
+                            .child(
+                                text(section.name.to_uppercase())
+                                    .font(type_::SECTION)
+                                    .color(if section_drop_highlight {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    }),
+                            ),
+                    )
+                    .child(
+                        el().grow(1.0)
+                            .h(if section_drop_highlight { 2.0 } else { 1.0 })
+                            .fill(if section_drop_highlight {
+                                p.accent
+                            } else {
+                                p.line
+                            }),
+                    ),
+            );
+            if let Some(indices) = visible.get(&section.id) {
+                let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
+                for &index in indices {
+                    let note = &s.store.data.notes[index];
+                    let dragging = drag.is_some_and(|d| d.id == note.id);
+                    let drop_bar = drag.and_then(|d| {
+                        let target = d.target?;
+                        if note.id == d.id {
+                            return None;
+                        }
+                        if target.before == Some(note.id) {
+                            Some(DropBar::Top)
+                        } else if target.before.is_none()
+                            && target.section_id == section.id
+                            && last_note_id == Some(note.id)
+                        {
+                            Some(DropBar::Bottom)
                         } else {
-                            p.line
-                        }),
-                ),
-        );
-        if let Some(indices) = visible.get(&section.id) {
-            let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
-            for &index in indices {
-                let note = &s.store.data.notes[index];
-                let dragging = drag.is_some_and(|d| d.id == note.id);
-                let drop_bar = drag.and_then(|d| {
-                    let target = d.target?;
-                    if note.id == d.id {
-                        return None;
-                    }
-                    if target.before == Some(note.id) {
-                        Some(DropBar::Top)
-                    } else if target.before.is_none()
-                        && target.section_id == section.id
-                        && last_note_id == Some(note.id)
-                    {
-                        Some(DropBar::Bottom)
-                    } else {
-                        None
-                    }
-                });
-                let previews: Vec<Option<AttachmentPreview>> = note
-                    .attachments
-                    .iter()
-                    .map(|a| preview_for_attachment(s, a))
-                    .collect();
-                notes = notes.child(note_card(
-                    note,
-                    &NoteCardView {
-                        selected: s.selected.contains(&note.id),
-                        collapsed: s.collapsed.contains(&note.id),
-                        animations: s.animations,
-                        entered: s.entered.contains(&note.id),
-                        dragging,
-                        drop_bar,
-                        previews: &previews,
-                        palette: p,
-                    },
-                ));
+                            None
+                        }
+                    });
+                    let previews: Vec<Option<AttachmentPreview>> = note
+                        .attachments
+                        .iter()
+                        .map(|a| preview_for_attachment(s, a))
+                        .collect();
+                    notes = notes.child(note_card(
+                        note,
+                        &NoteCardView {
+                            selected: s.selected.contains(&note.id),
+                            collapsed: s.collapsed.contains(&note.id),
+                            animations: s.animations,
+                            entered: s.entered.contains(&note.id),
+                            dragging,
+                            drop_bar,
+                            previews: &previews,
+                            markdown_style: &markdown_style,
+                            palette: p,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -5948,7 +6005,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text(attachment.name.clone())
                         .font(type_::LABEL)
-                        .color(p.ink),
+                        .color(p.ink)
+                        .wrap_anywhere(),
                 )
                 .child(
                     text(format_bytes(attachment.size))
@@ -6251,10 +6309,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .clip_rounded(12.0)
                     .child(glass_fill(&p, popover_mark, 12.0, toast_frost, toast_veil))
                     .child(
-                        el().w_full()
-                            .px(12.0)
-                            .py(7.0)
-                            .child(text(s.status.clone()).font(small()).color(p.ink)),
+                        el().w_full().px(12.0).py(7.0).child(
+                            text(s.status.clone())
+                                .font(small())
+                                .color(p.ink)
+                                .wrap_anywhere(),
+                        ),
                     )
                     .child(toast_highlight)
                     .child(toast_outline),
@@ -6282,10 +6342,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        el().grow(1.0).min_w(0.0).clip_soft(0.0).child(
+                        el().grow(1.0).min_w(0.0).child(
                             text(attachment.name.clone())
                                 .font(type_::LABEL)
-                                .color(p.ink),
+                                .color(p.ink)
+                                .truncate()
+                                .w_full(),
                         ),
                     )
                     .child(
@@ -6548,7 +6610,8 @@ fn main() {
             )
             .keep_running()
             .on_created(disable_native_frame)
-            .on_key_capture(settings_key_capture);
+            .on_key_capture(settings_key_capture)
+            .on_visibility(settings_on_visibility);
     let sketch_spec = SharedWindowSpec::new(
         "sketch",
         "Honcha Sketch",
@@ -6759,6 +6822,31 @@ mod tests {
                 .text,
             "Beta collect this"
         );
+    }
+
+    #[test]
+    fn search_matches_attachment_names_and_cross_field_queries() {
+        let note = Note {
+            id: Uuid::new_v4(),
+            section_id: Uuid::new_v4(),
+            text: "Alpha".into(),
+            done: false,
+            source: "Beta".into(),
+            created_at: 0,
+            attachments: vec![Attachment {
+                id: "file.PDF".into(),
+                name: "Report.PDF".into(),
+                size: 1,
+            }],
+        };
+        assert!(note_matches_query(&note, "report.pdf"));
+        assert!(note_matches_query(&note, "alpha beta"));
+        assert!(note_matches_query(&note, "beta report"));
+        assert!(!note_matches_query(&note, "gamma"));
+        assert!(contains_case_insensitive("ƏLAVƏ", "əlavə"));
+        assert!(has_image_extension("a.PNG"));
+        assert!(!has_image_extension("a.txt"));
+        assert!(!has_image_extension("png"));
     }
 
     #[test]
