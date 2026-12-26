@@ -25,7 +25,7 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
         let mode = if is_dark { &tuning.dark } else { &tuning.light };
         let tint = mode
             .tint_rgb()
-            .unwrap_or(if is_dark { 0x3a414b } else { 0xffffff });
+            .unwrap_or(if is_dark { 0x222831 } else { 0xffffff });
         LensParams {
             frost: data[3],
             veil: data[0],
@@ -54,7 +54,7 @@ fn lens_layer(mark: u32, shape: Shape, data: [f32; 4]) -> FxLayer {
             magnification: 1.0,
             shadow: 0.34,
             rim: 0.09,
-            tint: rgb(0x3a414b),
+            tint: rgb(0x222831),
             tint_amount: 0.88,
             ..Default::default()
         }

@@ -47,7 +47,7 @@ impl Default for LensTuning {
 impl LensTuning {
     pub fn dark() -> Self {
         Self {
-            tint: "#3a414b".into(),
+            tint: "#222831".into(),
             tint_amount: 0.88,
             veil: 0.58,
             frost: 0.32,
@@ -59,9 +59,9 @@ impl LensTuning {
             rim: 0.09,
             light_angle: -2.09,
             outline: "#ffffff".into(),
-            outline_alpha: 0.03,
+            outline_alpha: 0.05,
             highlight: "#ffffff".into(),
-            highlight_alpha: 0.03,
+            highlight_alpha: 0.05,
         }
     }
 
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(hex_rgb_u32("#3a414b"), Some(0x3a414b));
         assert_eq!(hex_rgb_u32("3a414b"), None);
         assert_eq!(hex_rgb_u32("#12345"), None);
-        assert_eq!(LensTuning::dark().tint_rgb(), Some(0x3a414b));
+        assert_eq!(LensTuning::dark().tint_rgb(), Some(0x222831));
         assert_eq!(LensTuning::light().tint_rgb(), Some(0xffffff));
         assert_eq!(hex_rgb_bytes("#3a414b"), Some([0x3a, 0x41, 0x4b]));
         assert_eq!(hex_rgb_bytes("#abc"), Some([0xaa, 0xbb, 0xcc]));
