@@ -6413,6 +6413,14 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     root
 }
 
+fn disable_native_frame(handle: rune::WindowHandle) {
+    let _ = handle.with_raw_handle(|raw| {
+        if let RawWindowHandle::Win32(win32) = raw.as_raw() {
+            Native::disable_native_frame(win32.hwnd.get());
+        }
+    });
+}
+
 fn main() {
     // Identical to the GPUI app: the capture-helper process must exit before
     // any window/store/framework initialization.
@@ -6572,6 +6580,7 @@ fn main() {
                     .min_size((380.0, 420.0)),
             )
             .keep_running()
+            .on_created(disable_native_frame)
             .on_key_capture(settings_key_capture);
     let sketch_spec = SharedWindowSpec::new(
         "sketch",
@@ -6588,6 +6597,7 @@ fn main() {
             .min_size((480.0, 360.0)),
     )
     .keep_running()
+    .on_created(disable_native_frame)
     .on_key_capture(sketch_key_capture)
     .on_close(sketch_on_close)
     .on_visibility(sketch_on_visibility);
@@ -6606,6 +6616,7 @@ fn main() {
             .min_size((380.0, 520.0)),
     )
     .keep_running()
+    .on_created(disable_native_frame)
     .on_key_capture(tuner_key_capture);
     let mut app = App::new(spec);
     let settings_handle = app.shared_window(sec_spec);
@@ -6634,6 +6645,7 @@ fn main() {
                     let hwnd = win32.hwnd.get();
                     HWND.store(hwnd, Ordering::Relaxed);
                     Native::bind_window(hwnd);
+                    Native::disable_native_frame(hwnd);
                     eprintln!("honcha: bound HWND {hwnd:#x}");
                     true
                 } else {
