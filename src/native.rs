@@ -204,6 +204,13 @@ impl Native {
     pub fn disable_native_frame(handle: isize) {
         windows_impl::disable_native_frame(handle);
     }
+    /// Whether the window's Win32 rectangle currently fills its monitor's work
+    /// area. Used instead of Rune's cached maximize flag so a stale fullscreen
+    /// transition cannot leave a normal window square or mislabel its button.
+    #[cfg(windows)]
+    pub fn window_fills_work_area(handle: isize) -> bool {
+        windows_impl::window_fills_work_area(handle)
+    }
     #[cfg(windows)]
     pub fn set_panel_owner(handle: isize) -> anyhow::Result<()> {
         windows_impl::set_panel_owner(handle)
@@ -234,7 +241,7 @@ mod windows_impl {
     use windows::{
         Win32::{
             Foundation::{
-                GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
+                GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
             },
             Graphics::Dwm::{
                 DWM_WINDOW_CORNER_PREFERENCE, DWMNCRENDERINGPOLICY, DWMNCRP_DISABLED,
@@ -244,8 +251,9 @@ mod windows_impl {
             Graphics::Gdi::{
                 BITMAP, CopyEnhMetaFileW, CopyMetaFileW, CreateBitmap, CreatePalette,
                 DeleteEnhMetaFile, DeleteMetaFile, DeleteObject, GetBitmapBits, GetEnhMetaFileBits,
-                GetMetaFileBitsEx, GetObjectW, GetPaletteEntries, HBITMAP, HENHMETAFILE, HGDIOBJ,
-                HPALETTE, LOGPALETTE, PALETTEENTRY,
+                GetMetaFileBitsEx, GetMonitorInfoW, GetObjectW, GetPaletteEntries, HBITMAP,
+                HENHMETAFILE, HGDIOBJ, HPALETTE, LOGPALETTE, MONITOR_DEFAULTTONEAREST, MONITORINFO,
+                MonitorFromWindow, PALETTEENTRY,
             },
             System::{
                 Com::{
@@ -294,6 +302,39 @@ mod windows_impl {
     static HOTKEY_CONFIG: Mutex<Option<(crate::model::Hotkey, crate::model::Hotkey)>> =
         Mutex::new(None);
     static BUSY: AtomicBool = AtomicBool::new(false);
+    fn covers_work_area(rect: RECT, work: RECT) -> bool {
+        let tol = 2;
+        rect.left <= work.left + tol
+            && rect.top <= work.top + tol
+            && rect.right >= work.right - tol
+            && rect.bottom >= work.bottom - tol
+    }
+    fn fills_work_area(hwnd: HWND) -> bool {
+        if !own(hwnd) {
+            return false;
+        }
+        unsafe {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return false;
+            }
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.0.is_null() {
+                return false;
+            }
+            let mut info = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(monitor, &mut info).as_bool() {
+                return false;
+            }
+            covers_work_area(rect, info.rcWork)
+        }
+    }
+    pub fn window_fills_work_area(handle: isize) -> bool {
+        fills_work_area(HWND(handle as *mut _))
+    }
     pub fn window_action(handle: isize, action: WindowAction) -> Result<()> {
         let hwnd = HWND(handle as *mut _);
         ensure!(own(hwnd), "Window does not belong to Honcha");
@@ -301,7 +342,10 @@ mod windows_impl {
             let command = match action {
                 WindowAction::Minimize => SC_MINIMIZE,
                 WindowAction::ToggleMaximize => {
-                    if IsZoomed(hwnd).as_bool() {
+                    // A stale maximize style after leaving fullscreen reports
+                    // IsZoomed with a small rect; treat only a window covering
+                    // its work area as maximized so the click still maximizes.
+                    if IsZoomed(hwnd).as_bool() && fills_work_area(hwnd) {
                         SC_RESTORE
                     } else {
                         SC_MAXIMIZE
@@ -1658,6 +1702,29 @@ mod windows_impl {
         #[test]
         fn system_dark_mode_reads_without_panicking() {
             let _dark: bool = super::super::Native::system_dark_mode();
+        }
+        #[test]
+        fn work_area_cover_check_distinguishes_maximized_from_restored() {
+            let work = RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1040,
+            };
+            let maximized = RECT {
+                left: -2,
+                top: -2,
+                right: 1922,
+                bottom: 1042,
+            };
+            let restored = RECT {
+                left: 200,
+                top: 150,
+                right: 560,
+                bottom: 790,
+            };
+            assert!(covers_work_area(maximized, work));
+            assert!(!covers_work_area(restored, work));
         }
         #[test]
         fn clipboard_objects_are_independent_and_bounded() {

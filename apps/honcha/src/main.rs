@@ -39,7 +39,7 @@ use rune::{
     App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, DragItem, DragOutcome,
     Easing, El, FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog,
     Mods, Phase, Pixels, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec,
-    Shadow, Shape, SharedWindowSpec, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
+    Shadow, Shape, SharedWindowSpec, Spring, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
     WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{ControlSize, Kit, Markdown, MarkdownStyle, Slider};
@@ -281,12 +281,54 @@ fn window_radius(maximized: bool) -> f32 {
 /// exactly as the GPUI app's `window_action` helper does.
 static HWND: AtomicIsize = AtomicIsize::new(0);
 
-fn window_action(action: WindowAction) {
-    let hwnd = HWND.load(Ordering::Relaxed);
-    if hwnd != 0
-        && let Err(error) = Native::window_action(hwnd, action)
-    {
+fn window_action_for(hwnd: isize, action: WindowAction) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Err(error) = Native::window_action(hwnd, action) {
         eprintln!("honcha: window action {action:?} failed: {error:#}");
+    }
+}
+
+/// HWND of the Rune window currently being rendered: the main window,
+/// or one of the shared Settings/Sketch/Glass Tuner windows.
+fn current_window_hwnd(s: &State, cx: &Cx<State>) -> isize {
+    let from_handle = |handle: Option<&WindowHandle>| -> isize {
+        let Some(handle) = handle else {
+            return 0;
+        };
+        handle
+            .with_raw_handle(|raw| match raw.as_raw() {
+                RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+                _ => 0,
+            })
+            .unwrap_or(0)
+    };
+    match cx.window_key() {
+        None | Some("main") => HWND.load(Ordering::Relaxed),
+        Some("settings") => from_handle(s.settings_window.as_ref()),
+        Some("sketch") => from_handle(s.sketch_window.as_ref()),
+        Some("glass-tuner") => from_handle(s.tuner_window.as_ref()),
+        Some(_) => 0,
+    }
+}
+
+/// Whether this window truly fills its monitor work area right now. A
+/// borderless fullscreen transition can leave Rune's cached maximize flag
+/// stale, so prefer the live Win32 rectangle whenever an HWND is available.
+fn window_shell_maximized(s: &State, cx: &Cx<State>) -> bool {
+    let hwnd = current_window_hwnd(s, cx);
+    if hwnd != 0 {
+        return Native::window_fills_work_area(hwnd);
+    }
+    cx.is_maximized()
+}
+
+fn shell_outer_radius(s: &State, cx: &Cx<State>) -> f32 {
+    if cx.is_full_screen() {
+        0.0
+    } else {
+        window_radius(window_shell_maximized(s, cx))
     }
 }
 
@@ -1136,13 +1178,17 @@ const IMAGE_EXTENSIONS: [&str; 6] = ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
 /// Thumbnail preview for an attachment, memoized by attachment id. Only
 /// image-extension attachments are decoded; any failure caches as None so
 /// the caller renders the filename chip fallback.
+fn has_image_extension(id: &str) -> bool {
+    let Some((_, ext)) = id.rsplit_once('.') else {
+        return false;
+    };
+    IMAGE_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+}
+
 fn preview_for_attachment(s: &State, attachment: &Attachment) -> Option<AttachmentPreview> {
-    let ext = attachment
-        .id
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
-    if !IMAGE_EXTENSIONS.contains(&ext.as_str()) {
+    if !has_image_extension(&attachment.id) {
         return None;
     }
     let cache = s.cache.as_ref()?;
@@ -1300,29 +1346,71 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+/// Case-insensitive substring check. `needle_lower` is already lowercased;
+/// ASCII queries avoid per-note Unicode lowercase allocations.
+fn contains_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_lower.is_ascii() && haystack.is_ascii() {
+        let hay = haystack.as_bytes();
+        let needle = needle_lower.as_bytes();
+        if needle.len() > hay.len() {
+            return false;
+        }
+        hay.windows(needle.len()).any(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(a, b)| a.to_ascii_lowercase() == *b)
+        })
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+/// Matches a note's text, source, or attachment names. A query containing
+/// whitespace can also span the field separator, matching the old joined-text
+/// search behavior.
+fn note_matches_query(note: &Note, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if contains_case_insensitive(&note.text, query)
+        || contains_case_insensitive(&note.source, query)
+        || note
+            .attachments
+            .iter()
+            .any(|a| contains_case_insensitive(&a.name, query))
+    {
+        return true;
+    }
+    if !query.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut hay = String::new();
+    hay.push_str(&note.text);
+    hay.push(' ');
+    hay.push_str(&note.source);
+    for attachment in &note.attachments {
+        hay.push(' ');
+        hay.push_str(&attachment.name);
+    }
+    contains_case_insensitive(&hay, query)
+}
+
 impl State {
     /// Port of GPUI `Copper::visible`: section -> note indices, store order.
     fn visible(&self) -> HashMap<Uuid, Vec<usize>> {
         let query = self.search.text.to_lowercase();
-        let mut grouped = HashMap::<Uuid, Vec<usize>>::new();
+        let mut grouped =
+            HashMap::<Uuid, Vec<usize>>::with_capacity(self.store.data.sections.len());
         for (index, n) in self.store.data.notes.iter().enumerate() {
             if (self.all
                 || !query.is_empty()
                 || n.section_id == self.store.data.settings.active_section)
                 && (self.show_done || !n.done)
-                && (query.is_empty()
-                    || format!(
-                        "{} {} {}",
-                        n.text,
-                        n.source,
-                        n.attachments
-                            .iter()
-                            .map(|a| a.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    )
-                    .to_lowercase()
-                    .contains(&query))
+                && note_matches_query(n, &query)
             {
                 grouped.entry(n.section_id).or_default().push(index);
             }
@@ -1771,12 +1859,7 @@ impl State {
         };
         tx.open_files(options, |s: &mut State, result, _tx| match result {
             Ok(Some(paths)) => {
-                for path in paths {
-                    match s.store.attach(&path) {
-                        Ok(a) => s.pending.push(a),
-                        Err(e) => s.set_status(e.to_string()),
-                    }
-                }
+                s.attach_paths(&paths);
             }
             Ok(None) => {}
             Err(e) => s.set_status(format!("File dialog unavailable: {e}")),
@@ -1870,7 +1953,9 @@ impl State {
                 .as_nanos();
             let file = std::env::temp_dir().join(format!("honcha-sketch-{nanos}.png"));
             std::fs::write(&file, self.sketch.png()?)?;
-            let mut attachment = self.store.attach(&file)?;
+            let attached = self.store.attach(&file);
+            let _ = std::fs::remove_file(&file);
+            let mut attachment = attached?;
             attachment.name = "Sketch.png".into();
             self.pending.push(attachment);
             self.drawing_open = false;
@@ -2138,7 +2223,7 @@ impl State {
             .data
             .sections
             .iter()
-            .filter(|section| query.is_empty() || section.name.to_lowercase().contains(&query))
+            .filter(|section| contains_case_insensitive(&section.name, &query))
             .map(|section| section.id)
             .collect()
     }
@@ -2455,6 +2540,12 @@ fn on_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     false
+}
+
+fn settings_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
+    if !visible {
+        s.recording_chord = None;
+    }
 }
 
 fn settings_key_capture(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
@@ -3012,7 +3103,13 @@ fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
     canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
 }
 
-fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
+fn caption_button(
+    p: &Palette,
+    icon: ChromeIcon,
+    label: &'static str,
+    hwnd: isize,
+    action: WindowAction,
+) -> El {
     let mark = if p.is_dark {
         gfx::GLASS_SEARCH_DARK
     } else {
@@ -3038,44 +3135,56 @@ fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: Wi
                 .center()
                 .radius(GLASS_PILL_RADIUS)
                 .hover_fill(p.glass_caption_hover)
-                .on_press(move |_s: &mut State| window_action(action))
+                .on_press(move |_s: &mut State, tx: &mut Tx| {
+                    if hwnd != 0 {
+                        window_action_for(hwnd, action);
+                    } else {
+                        match action {
+                            WindowAction::Minimize => tx.minimize(),
+                            WindowAction::ToggleMaximize => tx.toggle_maximized(),
+                            WindowAction::Close => tx.close_window(),
+                            WindowAction::Move => {}
+                        }
+                    }
+                })
                 .child(chrome_icon_colored(icon, p.glass_caption_icon)),
         )
         .child(highlight)
         .child(outline)
 }
 
-fn caption_button_tx(
-    p: &Palette,
-    icon: ChromeIcon,
-    label: &'static str,
-    handler: impl Fn(&mut Tx) + 'static,
-) -> El {
-    el().key(label)
-        .role("button")
-        .label(label)
-        .size(30.0, 30.0)
-        .center()
-        .hover_fill(p.hover)
-        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon_colored(icon, p.muted))
-}
-
-fn glass_caption_button(
-    p: &Palette,
-    icon: ChromeIcon,
-    label: &'static str,
-    handler: impl Fn(&mut Tx) + 'static,
-) -> El {
-    el().key(label)
-        .role("button")
-        .label(label)
-        .size(30.0, 30.0)
-        .center()
-        .radius(15.0)
-        .hover_fill(p.glass_caption_hover)
-        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon_colored(icon, p.glass_caption_icon))
+/// Three separate 30 px liquid-glass caption circles with 4 px gaps, shared
+/// by the main, Settings, Glass Tuner, and Sketch windows.
+fn caption_pill(p: &Palette, key: &'static str, hwnd: isize, maximized: bool) -> El {
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    row()
+        .key(key)
+        .gap(4.0)
+        .child(caption_button(
+            p,
+            ChromeIcon::Minimize,
+            "Minimize",
+            hwnd,
+            WindowAction::Minimize,
+        ))
+        .child(caption_button(
+            p,
+            maximized_icon,
+            "Maximize",
+            hwnd,
+            WindowAction::ToggleMaximize,
+        ))
+        .child(caption_button(
+            p,
+            ChromeIcon::Close,
+            "Close",
+            hwnd,
+            WindowAction::Close,
+        ))
 }
 
 fn text_button(p: &Palette, key: &'static str, label: &'static str, fg: Color) -> El {
@@ -3109,6 +3218,7 @@ struct NoteCardView<'a> {
     dragging: bool,
     drop_bar: Option<DropBar>,
     previews: &'a [Option<AttachmentPreview>],
+    markdown_style: &'a MarkdownStyle,
     palette: Palette,
 }
 
@@ -3150,9 +3260,9 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         });
     // Upstream's own tests render via MarkdownStyle (not build(&Kit)) with
     // min_w(0) on the markdown element inside a width-constrained box.
-    let style = MarkdownStyle::neutral(p.is_dark);
     let markdown = Markdown::new(note.text.clone())
-        .render(&style)
+        .wrap_anywhere(true)
+        .render(view.markdown_style)
         .key(format!("md/{id}"))
         .min_w(0.0);
     let body_text = if collapsed {
@@ -3186,7 +3296,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
         let attachment_clone = attachment.clone();
         let drag_id = attachment.id.clone();
         let thumb = if compact {
-            attachment_thumb_sized(preview, 140.0, 96.0, 44.0, 8.0, p.line)
+            // Two columns must fit the 320 px minimum window width.
+            attachment_thumb_sized(preview, 112.0, 96.0, 40.0, 8.0, p.line)
         } else {
             attachment_thumb(preview, p.line)
         };
@@ -3214,10 +3325,13 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
                 s.lightbox = Some(attachment_clone.clone());
             })
             .child(
-                col()
-                    .gap(4.0)
-                    .child(thumb)
-                    .child(text(attachment.name.clone()).font(small()).color(p.muted)),
+                col().gap(4.0).child(thumb).child(
+                    text(attachment.name.clone())
+                        .font(small())
+                        .color(p.muted)
+                        .w_full()
+                        .truncate(),
+                ),
             )
     };
     if images.len() == 1 {
@@ -3269,7 +3383,8 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
             .child(
                 text(format!("↗ {}", attachment.name))
                     .font(type_::LABEL)
-                    .color(p.accent),
+                    .color(p.accent)
+                    .wrap_anywhere(),
             );
         body = body.child(chip);
     }
@@ -3890,18 +4005,10 @@ fn sketch_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
 
 fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
     let fullscreen = cx.is_full_screen();
-    let outer = if fullscreen {
-        0.0
-    } else {
-        window_radius(maximized)
-    };
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let outer = shell_outer_radius(s, cx);
     col()
         .key("sketch-root")
         .w_full()
@@ -3952,25 +4059,7 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                         tx.close_window();
                     },
                 ))
-                .child(
-                    row()
-                        .key("sketch-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.card)
-                        .child(caption_button_tx(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(caption_button_tx(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(caption_button_tx(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "sketch-caption-pill", hwnd, maximized)),
         )
         .child(
             el().key("sketch-window-body")
@@ -4030,8 +4119,7 @@ fn settings_group(p: &Palette, title: &str, rows: Vec<El>) -> El {
         .w_full()
         .radius(18.0)
         .clip_rounded(18.0)
-        .fill(p.settings_group_fill)
-        .border(0.5, p.settings_group_border);
+        .fill(p.settings_group_fill);
     if !p.is_dark {
         body = body
             .gradient(p.settings_group_top, p.settings_group_bottom)
@@ -4074,7 +4162,11 @@ fn toggle_row(
     enabled: bool,
     handler: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let switch_motion = Spring::new(0.18, 0.0);
+    let knob_x = if enabled { 38.0 - 2.5 - 17.0 } else { 2.5 };
     let knob = el()
+        .key("knob")
+        .absolute(knob_x, 2.5)
         .size(17.0, 17.0)
         .radius(8.5)
         .fill(Color::WHITE)
@@ -4083,11 +4175,11 @@ fn toggle_row(
             blur: 1.5,
             color: c("#000000").alpha(0.22),
             ..Shadow::default()
-        });
-    let track = row()
+        })
+        .motion(switch_motion);
+    let track = el()
         .key("track")
-        .w(38.0)
-        .h(22.0)
+        .size(38.0, 22.0)
         .radius(11.0)
         .fill(if enabled {
             p.accent
@@ -4109,13 +4201,8 @@ fn toggle_row(
             color: c("#000000").alpha(0.10),
             ..Shadow::default()
         })
-        .px(2.5)
-        .center_y()
-        .child(if enabled {
-            row().w_full().child(el().grow(1.0)).child(knob)
-        } else {
-            row().w_full().child(knob)
-        });
+        .motion(switch_motion)
+        .child(knob);
     glass_row()
         .key(key)
         .gap(16.0)
@@ -4469,13 +4556,9 @@ fn tuner_color_slider(
 
 fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
     let fallback = GlassTuning::default();
     let current = s.glass_tuner.as_ref().map(|watcher| watcher.current());
     let tuning = current.as_deref().unwrap_or(&fallback);
@@ -4884,32 +4967,7 @@ fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(p.ink),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("tuner-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.settings_caption_fill)
-                        .border(0.5, p.settings_caption_border)
-                        .box_shadow(Shadow {
-                            y: 1.0,
-                            blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
-                            ..Shadow::default()
-                        })
-                        .child(glass_caption_button(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "tuner-caption-pill", hwnd, maximized)),
         )
         .child(
             el().key("tuner-scroll")
@@ -4922,13 +4980,9 @@ fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
     let settings = &s.store.data.settings;
     let theme_seg_button = |key: &'static str, label: &'static str, choice: ThemeChoice| {
         let active = s.theme_choice == choice;
@@ -5037,6 +5091,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .key("settings-general")
         .w_full()
         .gap(20.0)
+        .transition(Transition::asymmetric(
+            Transition::opacity(),
+            Transition::identity(),
+        ))
+        .opacity_motion(Spring::new(0.18, 0.0))
         .child(settings_group(
             &p,
             "Window",
@@ -5387,6 +5446,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .key("settings-shortcuts")
         .w_full()
         .gap(20.0)
+        .transition(Transition::asymmetric(
+            Transition::opacity(),
+            Transition::identity(),
+        ))
+        .opacity_motion(Spring::new(0.18, 0.0))
         .child(settings_group(&p, "Keyboard shortcuts", shortcut_rows))
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
@@ -5396,34 +5460,40 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .px(4.0),
         );
 
+    const TAB_WIDTH: f32 = 92.0;
+    const TAB_HEIGHT: f32 = 28.0;
+    let tab_motion = Spring::new(0.18, 0.0);
+    let tab_index = match s.settings_tab {
+        SettingsTab::General => 0.0,
+        SettingsTab::Shortcuts => 1.0,
+    };
+    let tab_indicator = el()
+        .key("tab-indicator")
+        .absolute(3.0 + tab_index * (TAB_WIDTH + 2.0), 3.0)
+        .size(TAB_WIDTH, TAB_HEIGHT)
+        .radius(8.0)
+        .fill(p.settings_seg_active_fill)
+        .border(0.5, p.settings_seg_active_border)
+        .box_shadow(Shadow {
+            y: 0.5,
+            blur: 1.5,
+            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.14 }),
+            ..Shadow::default()
+        })
+        .motion(tab_motion)
+        .inert()
+        .a11y_hidden();
     let tab_button = |key: &'static str, label: &'static str, tab: SettingsTab| {
         let active = s.settings_tab == tab;
         el().key(key)
             .role("button")
             .label(label)
+            .w(TAB_WIDTH)
+            .h(TAB_HEIGHT)
+            .center()
             .radius(8.0)
-            .px(14.0)
-            .py(6.0)
-            .fill(if active {
-                p.settings_seg_active_fill
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                0.5,
-                if active {
-                    p.settings_seg_active_border
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
             .hover_fill(p.settings_seg_hover)
-            .box_shadow(Shadow {
-                y: 0.5,
-                blur: 1.5,
-                color: c("#000000").alpha(if active && !p.is_dark { 0.14 } else { 0.0 }),
-                ..Shadow::default()
-            })
+            .motion(tab_motion)
             .on_press(move |s: &mut State| s.settings_tab = tab)
             .child(
                 text(label)
@@ -5466,32 +5536,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(p.ink),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("settings-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.settings_caption_fill)
-                        .border(0.5, p.settings_caption_border)
-                        .box_shadow(Shadow {
-                            y: 1.0,
-                            blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
-                            ..Shadow::default()
-                        })
-                        .child(glass_caption_button(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "settings-caption-pill", hwnd, maximized)),
         )
         .child(
             row().key("settings-tabs").w_full().px(24.0).pb(16.0).child(
@@ -5503,6 +5548,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     .px(3.0)
                     .py(3.0)
                     .gap(2.0)
+                    .motion(tab_motion)
+                    .child(tab_indicator)
                     .child(tab_button("tab-general", "General", SettingsTab::General))
                     .child(tab_button(
                         "tab-shortcuts",
@@ -5566,13 +5613,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         gfx::GLASS_POPOVER_LIGHT
     };
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
 
     let search_field = text_input(&s.search, type_::BODY)
         .key("search")
@@ -5672,29 +5715,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         _ => {}
     }
-    header = header.child(
-        row()
-            .key("caption-pill")
-            .gap(4.0)
-            .child(caption_button(
-                &p,
-                ChromeIcon::Minimize,
-                "Minimize",
-                WindowAction::Minimize,
-            ))
-            .child(caption_button(
-                &p,
-                maximized_icon,
-                "Maximize",
-                WindowAction::ToggleMaximize,
-            ))
-            .child(caption_button(
-                &p,
-                ChromeIcon::Close,
-                "Close",
-                WindowAction::Close,
-            )),
-    );
+    header = header.child(caption_pill(&p, "caption-pill", hwnd, maximized));
 
     let (section_highlight, section_outline) =
         glass_chrome_overlays(&p, "section-bar", GLASS_PILL_RADIUS);
@@ -5746,7 +5767,6 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(section_outline),
         );
 
-    let visible = s.visible();
     let (top_inset, bottom_inset) = chrome_insets(s);
     let mut notes = col()
         .key("notes")
@@ -5755,98 +5775,103 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         .px(14.0)
         .pt(top_inset)
         .pb(bottom_inset);
-    for section in &s.store.data.sections {
-        let section_id = section.id;
-        let drag = s.note_drag.as_ref().filter(|d| d.active);
-        let section_drop_highlight = drag.is_some_and(|d| {
-            d.target.is_some_and(|t| {
-                t.section_id == section.id
-                    && t.before.is_none()
-                    && visible.get(&section.id).is_none_or(|v| {
-                        v.is_empty() || (v.len() == 1 && s.store.data.notes[v[0]].id == d.id)
-                    })
-            })
-        });
-        notes = notes.child(
-            row()
-                .key(format!("section/{}", section.id))
-                .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
-                    s.section_rects.insert(section_id, rect);
-                    tx.live_only();
-                })
-                .w_full()
-                .px(8.0)
-                .gap(8.0)
-                .center_y()
-                .child(
-                    el().role("button")
-                        .label("Set active section")
-                        .on_press(move |s: &mut State| {
-                            let _ = s.store.change(|d| {
-                                d.settings.active_section = section_id;
-                                Ok(())
-                            });
-                            s.all = true;
+    if !s.drawing_open {
+        let visible = s.visible();
+        let markdown_style = MarkdownStyle::neutral(p.is_dark);
+        for section in &s.store.data.sections {
+            let section_id = section.id;
+            let drag = s.note_drag.as_ref().filter(|d| d.active);
+            let section_drop_highlight = drag.is_some_and(|d| {
+                d.target.is_some_and(|t| {
+                    t.section_id == section.id
+                        && t.before.is_none()
+                        && visible.get(&section.id).is_none_or(|v| {
+                            v.is_empty() || (v.len() == 1 && s.store.data.notes[v[0]].id == d.id)
                         })
-                        .child(
-                            text(section.name.to_uppercase())
-                                .font(type_::SECTION)
-                                .color(if section_drop_highlight {
-                                    p.accent
-                                } else {
-                                    p.muted
-                                }),
-                        ),
-                )
-                .child(
-                    el().grow(1.0)
-                        .h(if section_drop_highlight { 2.0 } else { 1.0 })
-                        .fill(if section_drop_highlight {
-                            p.accent
+                })
+            });
+            notes = notes.child(
+                row()
+                    .key(format!("section/{}", section.id))
+                    .on_layout_tx(move |s: &mut State, rect: [f32; 4], tx: &mut Tx| {
+                        s.section_rects.insert(section_id, rect);
+                        tx.live_only();
+                    })
+                    .w_full()
+                    .px(8.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        el().role("button")
+                            .label("Set active section")
+                            .on_press(move |s: &mut State| {
+                                let _ = s.store.change(|d| {
+                                    d.settings.active_section = section_id;
+                                    Ok(())
+                                });
+                                s.all = true;
+                            })
+                            .child(
+                                text(section.name.to_uppercase())
+                                    .font(type_::SECTION)
+                                    .color(if section_drop_highlight {
+                                        p.accent
+                                    } else {
+                                        p.muted
+                                    }),
+                            ),
+                    )
+                    .child(
+                        el().grow(1.0)
+                            .h(if section_drop_highlight { 2.0 } else { 1.0 })
+                            .fill(if section_drop_highlight {
+                                p.accent
+                            } else {
+                                p.line
+                            }),
+                    ),
+            );
+            if let Some(indices) = visible.get(&section.id) {
+                let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
+                for &index in indices {
+                    let note = &s.store.data.notes[index];
+                    let dragging = drag.is_some_and(|d| d.id == note.id);
+                    let drop_bar = drag.and_then(|d| {
+                        let target = d.target?;
+                        if note.id == d.id {
+                            return None;
+                        }
+                        if target.before == Some(note.id) {
+                            Some(DropBar::Top)
+                        } else if target.before.is_none()
+                            && target.section_id == section.id
+                            && last_note_id == Some(note.id)
+                        {
+                            Some(DropBar::Bottom)
                         } else {
-                            p.line
-                        }),
-                ),
-        );
-        if let Some(indices) = visible.get(&section.id) {
-            let last_note_id = indices.last().map(|&i| s.store.data.notes[i].id);
-            for &index in indices {
-                let note = &s.store.data.notes[index];
-                let dragging = drag.is_some_and(|d| d.id == note.id);
-                let drop_bar = drag.and_then(|d| {
-                    let target = d.target?;
-                    if note.id == d.id {
-                        return None;
-                    }
-                    if target.before == Some(note.id) {
-                        Some(DropBar::Top)
-                    } else if target.before.is_none()
-                        && target.section_id == section.id
-                        && last_note_id == Some(note.id)
-                    {
-                        Some(DropBar::Bottom)
-                    } else {
-                        None
-                    }
-                });
-                let previews: Vec<Option<AttachmentPreview>> = note
-                    .attachments
-                    .iter()
-                    .map(|a| preview_for_attachment(s, a))
-                    .collect();
-                notes = notes.child(note_card(
-                    note,
-                    &NoteCardView {
-                        selected: s.selected.contains(&note.id),
-                        collapsed: s.collapsed.contains(&note.id),
-                        animations: s.animations,
-                        entered: s.entered.contains(&note.id),
-                        dragging,
-                        drop_bar,
-                        previews: &previews,
-                        palette: p,
-                    },
-                ));
+                            None
+                        }
+                    });
+                    let previews: Vec<Option<AttachmentPreview>> = note
+                        .attachments
+                        .iter()
+                        .map(|a| preview_for_attachment(s, a))
+                        .collect();
+                    notes = notes.child(note_card(
+                        note,
+                        &NoteCardView {
+                            selected: s.selected.contains(&note.id),
+                            collapsed: s.collapsed.contains(&note.id),
+                            animations: s.animations,
+                            entered: s.entered.contains(&note.id),
+                            dragging,
+                            drop_bar,
+                            previews: &previews,
+                            markdown_style: &markdown_style,
+                            palette: p,
+                        },
+                    ));
+                }
             }
         }
     }
@@ -5981,7 +6006,8 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                 .child(
                     text(attachment.name.clone())
                         .font(type_::LABEL)
-                        .color(p.ink),
+                        .color(p.ink)
+                        .wrap_anywhere(),
                 )
                 .child(
                     text(format_bytes(attachment.size))
@@ -6284,10 +6310,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .clip_rounded(12.0)
                     .child(glass_fill(&p, popover_mark, 12.0, toast_frost, toast_veil))
                     .child(
-                        el().w_full()
-                            .px(12.0)
-                            .py(7.0)
-                            .child(text(s.status.clone()).font(small()).color(p.ink)),
+                        el().w_full().px(12.0).py(7.0).child(
+                            text(s.status.clone())
+                                .font(small())
+                                .color(p.ink)
+                                .wrap_anywhere(),
+                        ),
                     )
                     .child(toast_highlight)
                     .child(toast_outline),
@@ -6315,10 +6343,12 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
                     .gap(8.0)
                     .center_y()
                     .child(
-                        el().grow(1.0).min_w(0.0).clip_soft(0.0).child(
+                        el().grow(1.0).min_w(0.0).child(
                             text(attachment.name.clone())
                                 .font(type_::LABEL)
-                                .color(p.ink),
+                                .color(p.ink)
+                                .truncate()
+                                .w_full(),
                         ),
                     )
                     .child(
@@ -6581,7 +6611,8 @@ fn main() {
             )
             .keep_running()
             .on_created(disable_native_frame)
-            .on_key_capture(settings_key_capture);
+            .on_key_capture(settings_key_capture)
+            .on_visibility(settings_on_visibility);
     let sketch_spec = SharedWindowSpec::new(
         "sketch",
         "Honcha Sketch",
@@ -6792,6 +6823,31 @@ mod tests {
                 .text,
             "Beta collect this"
         );
+    }
+
+    #[test]
+    fn search_matches_attachment_names_and_cross_field_queries() {
+        let note = Note {
+            id: Uuid::new_v4(),
+            section_id: Uuid::new_v4(),
+            text: "Alpha".into(),
+            done: false,
+            source: "Beta".into(),
+            created_at: 0,
+            attachments: vec![Attachment {
+                id: "file.PDF".into(),
+                name: "Report.PDF".into(),
+                size: 1,
+            }],
+        };
+        assert!(note_matches_query(&note, "report.pdf"));
+        assert!(note_matches_query(&note, "alpha beta"));
+        assert!(note_matches_query(&note, "beta report"));
+        assert!(!note_matches_query(&note, "gamma"));
+        assert!(contains_case_insensitive("ƏLAVƏ", "əlavə"));
+        assert!(has_image_extension("a.PNG"));
+        assert!(!has_image_extension("a.txt"));
+        assert!(!has_image_extension("png"));
     }
 
     #[test]
