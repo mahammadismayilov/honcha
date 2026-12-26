@@ -3968,7 +3968,8 @@ fn glass_row() -> El {
 
 /// Translucent keycap / button matching the glass group material.
 fn glass_button(p: &Palette, key: &'static str, label: &'static str) -> El {
-    el().key(key)
+    let mut button = el()
+        .key(key)
         .role("button")
         .label(label)
         .radius(8.0)
@@ -3976,14 +3977,16 @@ fn glass_button(p: &Palette, key: &'static str, label: &'static str) -> El {
         .py(5.0)
         .fill(p.settings_btn_fill)
         .border(0.5, p.settings_btn_border)
-        .hover_fill(p.settings_btn_hover)
-        .box_shadow(Shadow {
+        .hover_fill(p.settings_btn_hover);
+    if !p.is_dark {
+        button = button.box_shadow(Shadow {
             y: 0.5,
             blur: 1.5,
-            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.07 }),
+            color: c("#000000").alpha(0.07),
             ..Shadow::default()
-        })
-        .child(text(label).font(type_::LABEL).color(p.ink))
+        });
+    }
+    button.child(text(label).font(type_::LABEL).color(p.ink))
 }
 
 /// A small translucent keycap (shortcut and chord labels).
@@ -4003,14 +4006,17 @@ fn settings_group(p: &Palette, title: &str, rows: Vec<El>) -> El {
         .radius(18.0)
         .clip_rounded(18.0)
         .fill(p.settings_group_fill)
-        .gradient(p.settings_group_top, p.settings_group_bottom)
-        .border(0.5, p.settings_group_border)
-        .box_shadow(Shadow {
-            y: 1.0,
-            blur: 2.0,
-            color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.06 }),
-            ..Shadow::default()
-        });
+        .border(0.5, p.settings_group_border);
+    if !p.is_dark {
+        body = body
+            .gradient(p.settings_group_top, p.settings_group_bottom)
+            .box_shadow(Shadow {
+                y: 1.0,
+                blur: 2.0,
+                color: c("#000000").alpha(0.06),
+                ..Shadow::default()
+            });
+    }
     for (index, row_el) in rows.into_iter().enumerate() {
         if index > 0 {
             body = body.child(
@@ -4117,7 +4123,8 @@ fn timing_row(
     interval: bool,
 ) -> El {
     let step_button = |suffix: &'static str, glyph: &'static str, delta: i32| {
-        el().key(format!("{key}-{suffix}"))
+        let mut button = el()
+            .key(format!("{key}-{suffix}"))
             .role("button")
             .label(label)
             .size(30.0, 28.0)
@@ -4125,13 +4132,16 @@ fn timing_row(
             .radius(8.0)
             .fill(p.settings_btn_fill)
             .border(0.5, p.settings_btn_border)
-            .hover_fill(p.settings_btn_hover)
-            .box_shadow(Shadow {
+            .hover_fill(p.settings_btn_hover);
+        if !p.is_dark {
+            button = button.box_shadow(Shadow {
                 y: 0.5,
                 blur: 1.5,
-                color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.07 }),
+                color: c("#000000").alpha(0.07),
                 ..Shadow::default()
-            })
+            });
+        }
+        button
             .on_press(move |s: &mut State, _tx: &mut Tx| s.adjust_timing(interval, delta))
             .child(text(glyph).font(type_::LABEL).color(p.ink))
     };
@@ -4203,7 +4213,7 @@ fn chord_row(
                 .box_shadow(Shadow {
                     y: 0.5,
                     blur: 1.5,
-                    color: c("#000000").alpha(if p.is_dark { 0.22 } else { 0.07 }),
+                    color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.07 }),
                     ..Shadow::default()
                 })
                 .on_press(move |s: &mut State, _tx: &mut Tx| {
@@ -4859,7 +4869,7 @@ fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
                         .box_shadow(Shadow {
                             y: 1.0,
                             blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.08 }),
+                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
                             ..Shadow::default()
                         })
                         .child(glass_caption_button(
@@ -5386,7 +5396,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
             .box_shadow(Shadow {
                 y: 0.5,
                 blur: 1.5,
-                color: c("#000000").alpha(if active { 0.14 } else { 0.0 }),
+                color: c("#000000").alpha(if active && !p.is_dark { 0.14 } else { 0.0 }),
                 ..Shadow::default()
             })
             .on_press(move |s: &mut State| s.settings_tab = tab)
@@ -5441,7 +5451,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .box_shadow(Shadow {
                             y: 1.0,
                             blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.25 } else { 0.08 }),
+                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
                             ..Shadow::default()
                         })
                         .child(glass_caption_button(
