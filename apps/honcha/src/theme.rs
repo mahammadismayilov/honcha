@@ -152,7 +152,7 @@ impl Palette {
             glass_frost: 0.32,
             glass_outline: Color::WHITE.alpha(0.05),
             glass_highlight: Color::WHITE.alpha(0.05),
-            settings_bg_top: hex("#0d0f12"),
+            settings_bg_top: hex("#08090b"),
             settings_bg_bottom: hex("#08090b"),
             settings_border: hex("#282d34").alpha(0.90),
             settings_group_fill: hex("#13161a").alpha(0.97),
