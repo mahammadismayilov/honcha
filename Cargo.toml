@@ -29,7 +29,7 @@ debug = 0
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+codegen-units = 16
 strip = true
 
 # Faster local release builds (no LTO, parallel codegen). Keep `release` for
