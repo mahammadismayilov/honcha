@@ -39,7 +39,7 @@ use rune::{
     App, AppHandle, AppSpec, CloseResponse, Color, Cursor, Curve, Cx, DragItem, DragOutcome,
     Easing, El, FileDialogOptions, GesturePhase, ImageCache, Key, KeyEvent, LineCap, MessageDialog,
     Mods, Phase, Pixels, PointerButton, PointerPress, PopupItem, PopupMenu, ScrollFade, ScrollSpec,
-    Shadow, Shape, SharedWindowSpec, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
+    Shadow, Shape, SharedWindowSpec, Spring, SurfaceFit, TextEdit, Titlebar, Transition, Tx, Waker,
     WindowHandle, WindowOptions, auto_grow, canvas, col, el, row, text, text_input,
 };
 use rune_kit::{ControlSize, Kit, Markdown, MarkdownStyle, Slider};
@@ -281,12 +281,54 @@ fn window_radius(maximized: bool) -> f32 {
 /// exactly as the GPUI app's `window_action` helper does.
 static HWND: AtomicIsize = AtomicIsize::new(0);
 
-fn window_action(action: WindowAction) {
-    let hwnd = HWND.load(Ordering::Relaxed);
-    if hwnd != 0
-        && let Err(error) = Native::window_action(hwnd, action)
-    {
+fn window_action_for(hwnd: isize, action: WindowAction) {
+    if hwnd == 0 {
+        return;
+    }
+    if let Err(error) = Native::window_action(hwnd, action) {
         eprintln!("honcha: window action {action:?} failed: {error:#}");
+    }
+}
+
+/// HWND of the Rune window currently being rendered: the main window,
+/// or one of the shared Settings/Sketch/Glass Tuner windows.
+fn current_window_hwnd(s: &State, cx: &Cx<State>) -> isize {
+    let from_handle = |handle: Option<&WindowHandle>| -> isize {
+        let Some(handle) = handle else {
+            return 0;
+        };
+        handle
+            .with_raw_handle(|raw| match raw.as_raw() {
+                RawWindowHandle::Win32(win32) => win32.hwnd.get(),
+                _ => 0,
+            })
+            .unwrap_or(0)
+    };
+    match cx.window_key() {
+        None | Some("main") => HWND.load(Ordering::Relaxed),
+        Some("settings") => from_handle(s.settings_window.as_ref()),
+        Some("sketch") => from_handle(s.sketch_window.as_ref()),
+        Some("glass-tuner") => from_handle(s.tuner_window.as_ref()),
+        Some(_) => 0,
+    }
+}
+
+/// Whether this window truly fills its monitor work area right now. A
+/// borderless fullscreen transition can leave Rune's cached maximize flag
+/// stale, so prefer the live Win32 rectangle whenever an HWND is available.
+fn window_shell_maximized(s: &State, cx: &Cx<State>) -> bool {
+    let hwnd = current_window_hwnd(s, cx);
+    if hwnd != 0 {
+        return Native::window_fills_work_area(hwnd);
+    }
+    cx.is_maximized()
+}
+
+fn shell_outer_radius(s: &State, cx: &Cx<State>) -> f32 {
+    if cx.is_full_screen() {
+        0.0
+    } else {
+        window_radius(window_shell_maximized(s, cx))
     }
 }
 
@@ -3012,7 +3054,13 @@ fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
     canvas(shape.view_box(14.0, 14.0)).size(14.0, 14.0)
 }
 
-fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
+fn caption_button(
+    p: &Palette,
+    icon: ChromeIcon,
+    label: &'static str,
+    hwnd: isize,
+    action: WindowAction,
+) -> El {
     let mark = if p.is_dark {
         gfx::GLASS_SEARCH_DARK
     } else {
@@ -3038,44 +3086,56 @@ fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: Wi
                 .center()
                 .radius(GLASS_PILL_RADIUS)
                 .hover_fill(p.glass_caption_hover)
-                .on_press(move |_s: &mut State| window_action(action))
+                .on_press(move |_s: &mut State, tx: &mut Tx| {
+                    if hwnd != 0 {
+                        window_action_for(hwnd, action);
+                    } else {
+                        match action {
+                            WindowAction::Minimize => tx.minimize(),
+                            WindowAction::ToggleMaximize => tx.toggle_maximized(),
+                            WindowAction::Close => tx.close_window(),
+                            WindowAction::Move => {}
+                        }
+                    }
+                })
                 .child(chrome_icon_colored(icon, p.glass_caption_icon)),
         )
         .child(highlight)
         .child(outline)
 }
 
-fn caption_button_tx(
-    p: &Palette,
-    icon: ChromeIcon,
-    label: &'static str,
-    handler: impl Fn(&mut Tx) + 'static,
-) -> El {
-    el().key(label)
-        .role("button")
-        .label(label)
-        .size(30.0, 30.0)
-        .center()
-        .hover_fill(p.hover)
-        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon_colored(icon, p.muted))
-}
-
-fn glass_caption_button(
-    p: &Palette,
-    icon: ChromeIcon,
-    label: &'static str,
-    handler: impl Fn(&mut Tx) + 'static,
-) -> El {
-    el().key(label)
-        .role("button")
-        .label(label)
-        .size(30.0, 30.0)
-        .center()
-        .radius(15.0)
-        .hover_fill(p.glass_caption_hover)
-        .on_press(move |_s: &mut State, tx: &mut Tx| handler(tx))
-        .child(chrome_icon_colored(icon, p.glass_caption_icon))
+/// Three separate 30 px liquid-glass caption circles with 4 px gaps, shared
+/// by the main, Settings, Glass Tuner, and Sketch windows.
+fn caption_pill(p: &Palette, key: &'static str, hwnd: isize, maximized: bool) -> El {
+    let maximized_icon = if maximized {
+        ChromeIcon::Restore
+    } else {
+        ChromeIcon::Maximize
+    };
+    row()
+        .key(key)
+        .gap(4.0)
+        .child(caption_button(
+            p,
+            ChromeIcon::Minimize,
+            "Minimize",
+            hwnd,
+            WindowAction::Minimize,
+        ))
+        .child(caption_button(
+            p,
+            maximized_icon,
+            "Maximize",
+            hwnd,
+            WindowAction::ToggleMaximize,
+        ))
+        .child(caption_button(
+            p,
+            ChromeIcon::Close,
+            "Close",
+            hwnd,
+            WindowAction::Close,
+        ))
 }
 
 fn text_button(p: &Palette, key: &'static str, label: &'static str, fg: Color) -> El {
@@ -3152,6 +3212,7 @@ fn note_card(note: &Note, view: &NoteCardView) -> El {
     // min_w(0) on the markdown element inside a width-constrained box.
     let style = MarkdownStyle::neutral(p.is_dark);
     let markdown = Markdown::new(note.text.clone())
+        .wrap_anywhere(true)
         .render(&style)
         .key(format!("md/{id}"))
         .min_w(0.0);
@@ -3890,18 +3951,10 @@ fn sketch_on_visibility(s: &mut State, visible: bool, _tx: &mut Tx) {
 
 fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
     let fullscreen = cx.is_full_screen();
-    let outer = if fullscreen {
-        0.0
-    } else {
-        window_radius(maximized)
-    };
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let outer = shell_outer_radius(s, cx);
     col()
         .key("sketch-root")
         .w_full()
@@ -3952,25 +4005,7 @@ fn sketch_window_view(s: &State, cx: &mut Cx<State>) -> El {
                         tx.close_window();
                     },
                 ))
-                .child(
-                    row()
-                        .key("sketch-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.card)
-                        .child(caption_button_tx(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(caption_button_tx(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(caption_button_tx(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "sketch-caption-pill", hwnd, maximized)),
         )
         .child(
             el().key("sketch-window-body")
@@ -4030,8 +4065,7 @@ fn settings_group(p: &Palette, title: &str, rows: Vec<El>) -> El {
         .w_full()
         .radius(18.0)
         .clip_rounded(18.0)
-        .fill(p.settings_group_fill)
-        .border(0.5, p.settings_group_border);
+        .fill(p.settings_group_fill);
     if !p.is_dark {
         body = body
             .gradient(p.settings_group_top, p.settings_group_bottom)
@@ -4074,7 +4108,11 @@ fn toggle_row(
     enabled: bool,
     handler: impl Fn(&mut State, &mut Tx) + 'static,
 ) -> El {
+    let switch_motion = Spring::new(0.18, 0.0);
+    let knob_x = if enabled { 38.0 - 2.5 - 17.0 } else { 2.5 };
     let knob = el()
+        .key("knob")
+        .absolute(knob_x, 2.5)
         .size(17.0, 17.0)
         .radius(8.5)
         .fill(Color::WHITE)
@@ -4083,11 +4121,11 @@ fn toggle_row(
             blur: 1.5,
             color: c("#000000").alpha(0.22),
             ..Shadow::default()
-        });
-    let track = row()
+        })
+        .motion(switch_motion);
+    let track = el()
         .key("track")
-        .w(38.0)
-        .h(22.0)
+        .size(38.0, 22.0)
         .radius(11.0)
         .fill(if enabled {
             p.accent
@@ -4109,13 +4147,8 @@ fn toggle_row(
             color: c("#000000").alpha(0.10),
             ..Shadow::default()
         })
-        .px(2.5)
-        .center_y()
-        .child(if enabled {
-            row().w_full().child(el().grow(1.0)).child(knob)
-        } else {
-            row().w_full().child(knob)
-        });
+        .motion(switch_motion)
+        .child(knob);
     glass_row()
         .key(key)
         .gap(16.0)
@@ -4469,13 +4502,9 @@ fn tuner_color_slider(
 
 fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
     let fallback = GlassTuning::default();
     let current = s.glass_tuner.as_ref().map(|watcher| watcher.current());
     let tuning = current.as_deref().unwrap_or(&fallback);
@@ -4884,32 +4913,7 @@ fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(p.ink),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("tuner-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.settings_caption_fill)
-                        .border(0.5, p.settings_caption_border)
-                        .box_shadow(Shadow {
-                            y: 1.0,
-                            blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
-                            ..Shadow::default()
-                        })
-                        .child(glass_caption_button(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "tuner-caption-pill", hwnd, maximized)),
         )
         .child(
             el().key("tuner-scroll")
@@ -4922,13 +4926,9 @@ fn tuner_view(s: &State, cx: &mut Cx<State>) -> El {
 
 fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
     let p = s.palette();
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
     let settings = &s.store.data.settings;
     let theme_seg_button = |key: &'static str, label: &'static str, choice: ThemeChoice| {
         let active = s.theme_choice == choice;
@@ -5037,6 +5037,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .key("settings-general")
         .w_full()
         .gap(20.0)
+        .transition(Transition::asymmetric(
+            Transition::opacity(),
+            Transition::identity(),
+        ))
+        .opacity_motion(Spring::new(0.18, 0.0))
         .child(settings_group(
             &p,
             "Window",
@@ -5387,6 +5392,11 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
         .key("settings-shortcuts")
         .w_full()
         .gap(20.0)
+        .transition(Transition::asymmetric(
+            Transition::opacity(),
+            Transition::identity(),
+        ))
+        .opacity_motion(Spring::new(0.18, 0.0))
         .child(settings_group(&p, "Keyboard shortcuts", shortcut_rows))
         .child(
             text("Double-tap Shift gestures can be enabled in General. Left captures; right toggles the notes window.")
@@ -5396,34 +5406,40 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                 .px(4.0),
         );
 
+    const TAB_WIDTH: f32 = 92.0;
+    const TAB_HEIGHT: f32 = 28.0;
+    let tab_motion = Spring::new(0.18, 0.0);
+    let tab_index = match s.settings_tab {
+        SettingsTab::General => 0.0,
+        SettingsTab::Shortcuts => 1.0,
+    };
+    let tab_indicator = el()
+        .key("tab-indicator")
+        .absolute(3.0 + tab_index * (TAB_WIDTH + 2.0), 3.0)
+        .size(TAB_WIDTH, TAB_HEIGHT)
+        .radius(8.0)
+        .fill(p.settings_seg_active_fill)
+        .border(0.5, p.settings_seg_active_border)
+        .box_shadow(Shadow {
+            y: 0.5,
+            blur: 1.5,
+            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.14 }),
+            ..Shadow::default()
+        })
+        .motion(tab_motion)
+        .inert()
+        .a11y_hidden();
     let tab_button = |key: &'static str, label: &'static str, tab: SettingsTab| {
         let active = s.settings_tab == tab;
         el().key(key)
             .role("button")
             .label(label)
+            .w(TAB_WIDTH)
+            .h(TAB_HEIGHT)
+            .center()
             .radius(8.0)
-            .px(14.0)
-            .py(6.0)
-            .fill(if active {
-                p.settings_seg_active_fill
-            } else {
-                Color::TRANSPARENT
-            })
-            .border(
-                0.5,
-                if active {
-                    p.settings_seg_active_border
-                } else {
-                    Color::TRANSPARENT
-                },
-            )
             .hover_fill(p.settings_seg_hover)
-            .box_shadow(Shadow {
-                y: 0.5,
-                blur: 1.5,
-                color: c("#000000").alpha(if active && !p.is_dark { 0.14 } else { 0.0 }),
-                ..Shadow::default()
-            })
+            .motion(tab_motion)
             .on_press(move |s: &mut State| s.settings_tab = tab)
             .child(
                 text(label)
@@ -5466,32 +5482,7 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                         .color(p.ink),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    row()
-                        .key("settings-caption-pill")
-                        .radius(15.0)
-                        .clip_rounded(15.0)
-                        .fill(p.settings_caption_fill)
-                        .border(0.5, p.settings_caption_border)
-                        .box_shadow(Shadow {
-                            y: 1.0,
-                            blur: 2.0,
-                            color: c("#000000").alpha(if p.is_dark { 0.0 } else { 0.08 }),
-                            ..Shadow::default()
-                        })
-                        .child(glass_caption_button(
-                            &p,
-                            ChromeIcon::Minimize,
-                            "Minimize",
-                            |tx| tx.minimize(),
-                        ))
-                        .child(glass_caption_button(&p, maximized_icon, "Maximize", |tx| {
-                            tx.toggle_maximized()
-                        }))
-                        .child(glass_caption_button(&p, ChromeIcon::Close, "Close", |tx| {
-                            tx.close_window()
-                        })),
-                ),
+                .child(caption_pill(&p, "settings-caption-pill", hwnd, maximized)),
         )
         .child(
             row().key("settings-tabs").w_full().px(24.0).pb(16.0).child(
@@ -5503,6 +5494,8 @@ fn settings_view(s: &State, cx: &mut Cx<State>) -> El {
                     .px(3.0)
                     .py(3.0)
                     .gap(2.0)
+                    .motion(tab_motion)
+                    .child(tab_indicator)
                     .child(tab_button("tab-general", "General", SettingsTab::General))
                     .child(tab_button(
                         "tab-shortcuts",
@@ -5566,13 +5559,9 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     } else {
         gfx::GLASS_POPOVER_LIGHT
     };
-    let maximized = cx.is_maximized();
-    let outer = window_radius(maximized);
-    let maximized_icon = if maximized {
-        ChromeIcon::Restore
-    } else {
-        ChromeIcon::Maximize
-    };
+    let hwnd = current_window_hwnd(s, cx);
+    let maximized = window_shell_maximized(s, cx);
+    let outer = shell_outer_radius(s, cx);
 
     let search_field = text_input(&s.search, type_::BODY)
         .key("search")
@@ -5672,29 +5661,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
         }
         _ => {}
     }
-    header = header.child(
-        row()
-            .key("caption-pill")
-            .gap(4.0)
-            .child(caption_button(
-                &p,
-                ChromeIcon::Minimize,
-                "Minimize",
-                WindowAction::Minimize,
-            ))
-            .child(caption_button(
-                &p,
-                maximized_icon,
-                "Maximize",
-                WindowAction::ToggleMaximize,
-            ))
-            .child(caption_button(
-                &p,
-                ChromeIcon::Close,
-                "Close",
-                WindowAction::Close,
-            )),
-    );
+    header = header.child(caption_pill(&p, "caption-pill", hwnd, maximized));
 
     let (section_highlight, section_outline) =
         glass_chrome_overlays(&p, "section-bar", GLASS_PILL_RADIUS);
