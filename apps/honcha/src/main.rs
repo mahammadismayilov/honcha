@@ -3010,14 +3010,36 @@ fn chrome_icon_colored(icon: ChromeIcon, stroke: Color) -> El {
 }
 
 fn caption_button(p: &Palette, icon: ChromeIcon, label: &'static str, action: WindowAction) -> El {
+    let mark = if p.is_dark {
+        gfx::GLASS_SEARCH_DARK
+    } else {
+        gfx::GLASS_SEARCH
+    };
+    let (highlight, outline) = glass_chrome_overlays(p, "caption", GLASS_PILL_RADIUS);
     el().key(label)
-        .role("button")
-        .label(label)
         .size(30.0, 30.0)
         .center()
-        .hover_fill(p.hover)
-        .on_press(move |_s: &mut State| window_action(action))
-        .child(chrome_icon_colored(icon, p.muted))
+        .radius(GLASS_PILL_RADIUS)
+        .clip_rounded(GLASS_PILL_RADIUS)
+        .child(glass_fill(
+            p,
+            mark,
+            GLASS_PILL_RADIUS,
+            p.glass_frost,
+            p.glass_veil,
+        ))
+        .child(
+            el().role("button")
+                .label(label)
+                .size(30.0, 30.0)
+                .center()
+                .radius(GLASS_PILL_RADIUS)
+                .hover_fill(p.glass_caption_hover)
+                .on_press(move |_s: &mut State| window_action(action))
+                .child(chrome_icon_colored(icon, p.glass_caption_icon)),
+        )
+        .child(highlight)
+        .child(outline)
 }
 
 fn caption_button_tx(
@@ -5650,6 +5672,7 @@ fn view(s: &State, cx: &mut Cx<State>) -> El {
     header = header.child(
         row()
             .key("caption-pill")
+            .gap(4.0)
             .child(caption_button(
                 &p,
                 ChromeIcon::Minimize,
