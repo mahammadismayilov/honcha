@@ -10,17 +10,36 @@ name = "honcha-setup"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = true }
+# Keep Rune and windows features aligned with apps/honcha so Cargo reuses the
+# app's release artifacts instead of rebuilding the Rune/wgpu tree.
+rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "png", "tooling"] }
 anyhow = "1"
+# Feature-aligned with the app graph (unused directly) so Cargo reuses compiled Rune crates.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+memchr = "2"
 directories = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
-    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
     "Win32_System_Com",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_DataExchange",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
     "Win32_Storage_FileSystem",
+    "Win32_Networking_WinHttp",
 ] }
 
 [build-dependencies]

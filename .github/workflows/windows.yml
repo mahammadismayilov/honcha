@@ -21,13 +21,15 @@ jobs:
         shell: pwsh
         run: rustup show
       - uses: Swatinem/rust-cache@v2
+        with:
+          # PRs restore the main/tag cache but do not spend minutes saving a new one.
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+          cache-on-failure: true
       - name: Format check
         run: cargo fmt --check
       - name: Test and package native app
         shell: pwsh
-        run: |
-          $profile = if ("${{ github.ref }}" -like "refs/tags/v*") { "release" } else { "release-fast" }
-          ./scripts/build-windows.ps1 -Profile $profile
+        run: ./scripts/build-windows.ps1 -Profile release-fast
       - uses: actions/upload-artifact@v4
         with:
           name: Honcha-windows-x64
