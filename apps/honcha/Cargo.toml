@@ -10,7 +10,9 @@ name = "honcha"
 path = "src/main.rs"
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = true, features = ["tooling", "native-file-dialog"] }
+# Minimal Windows feature set: skip Rune's default SVG/usvg/resvg chain and
+# mobile/Linux/web-only features. Keep in sync with apps/installer.
+rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "png", "tooling"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = false, features = ["markdown", "syntax"] }
 rune-fx = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e" }
 # The framework-free lib crate at the workspace root (model + Win32 native).

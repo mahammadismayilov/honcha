@@ -1,7 +1,7 @@
 param(
     [switch]$SkipTests,
     [ValidateSet('release', 'release-fast')]
-    [string]$Profile = 'release'
+    [string]$Profile = 'release-fast'
 )
 $ErrorActionPreference = 'Stop'
 Set-Location (Split-Path $PSScriptRoot -Parent)
@@ -24,10 +24,8 @@ if (-not $SkipTests) {
     cargo test --workspace --exclude honcha-installer --locked
     if ($LASTEXITCODE -ne 0) { throw 'Tests failed.' }
 }
-cargo build --profile $Profile --locked
+cargo build --profile $Profile --locked --workspace --exclude honcha-installer --bins
 if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-cargo build --profile $Profile --locked -p honcha --bin honcha-cli
-if ($LASTEXITCODE -ne 0) { throw 'CLI build failed.' }
 # Validate the executable's resource, rather than trusting a source manifest.
 $mt = Get-ChildItem (Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin\*\x64\mt.exe') | Sort-Object FullName -Descending | Select-Object -First 1
 if (-not $mt) { throw 'Windows SDK manifest tool mt.exe was not found.' }
