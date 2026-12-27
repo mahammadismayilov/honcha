@@ -14,7 +14,11 @@ path = "src/main.rs"
 # app's release artifacts instead of rebuilding the Rune/wgpu tree.
 rune = { git = "https://github.com/anomalyco/rune", rev = "e681c9bdcabc960e3ccd29338b5afae8958d259e", default-features = false, features = ["accessibility", "embedded-fonts", "native-file-dialog", "png", "tooling"] }
 anyhow = "1"
+# Feature-aligned with the app graph (unused directly) so Cargo reuses compiled Rune crates.
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+uuid = { version = "1", features = ["v4", "serde"] }
+memchr = "2"
 directories = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 windows = { version = "=0.62.2", features = [

@@ -1203,8 +1203,11 @@ dependencies = [
  "directories",
  "embed-resource",
  "flate2",
+ "memchr",
  "rune",
+ "serde",
  "serde_json",
+ "uuid",
  "windows",
 ]
 
