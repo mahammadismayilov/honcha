@@ -368,11 +368,52 @@ mod windows_impl {
         }
         Ok(())
     }
+    fn apply_window_icon(hwnd: HWND) {
+        unsafe {
+            let module = GetModuleHandleW(None).unwrap_or_default();
+            let instance = HINSTANCE(module.0);
+            let small_w = GetSystemMetrics(SM_CXSMICON);
+            let small_h = GetSystemMetrics(SM_CYSMICON);
+            if let Ok(small) = LoadImageW(
+                Some(instance),
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                small_w,
+                small_h,
+                LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_SMALL as usize)),
+                    Some(LPARAM(small.0 as isize)),
+                );
+            }
+            let big_w = GetSystemMetrics(SM_CXICON);
+            let big_h = GetSystemMetrics(SM_CYICON);
+            if let Ok(big) = LoadImageW(
+                Some(instance),
+                PCWSTR(1 as _),
+                IMAGE_ICON,
+                big_w,
+                big_h,
+                LR_SHARED,
+            ) {
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_SETICON,
+                    Some(WPARAM(ICON_BIG as usize)),
+                    Some(LPARAM(big.0 as isize)),
+                );
+            }
+        }
+    }
     pub fn disable_native_frame(handle: isize) {
         let hwnd = HWND(handle as *mut _);
         if !own(hwnd) {
             return;
         }
+        apply_window_icon(hwnd);
         let policy = DWMNCRP_DISABLED;
         let _ = unsafe {
             DwmSetWindowAttribute(
